@@ -348,7 +348,12 @@ the pool takes in the server's last message without noticing that the
 connection is gone, and it talks to the server over its Unix socket, where
 the query then cannot even be sent.  That request may fail; the worker has
 to survive it, and the one after it has to be answered on a new
-connection.
+connection.  Whether that send fails at once is up to libpq, so the script
+does the same once more against `ci/fakepg.py`, a few lines of Python that
+speak just enough of the protocol: it ends the session with the same
+message but keeps its socket open for writing, and the query goes out with
+every libpq.  That request has to fail at once, not wait out
+`postgres_result_timeout`.
 
 ## License
 

@@ -44,6 +44,25 @@ static ngx_int_t ngx_postgres_upstream_query_sent(ngx_http_request_t *r,
     int pgrc);
 
 
+/* After a query has gone out, look at the connection once more in the next
+ * step instead of waiting for it to become readable.  What the server sent
+ * before the query may already be there: above all the end of the stream
+ * from a server that went away while the connection sat in the pool, after
+ * the pool's idle handler read what came with it.  epoll reports a socket
+ * once when it becomes readable, not again while it stays so, and libpq
+ * may take a write to a closed socket for a success and keep the error for
+ * the next read: the libpq of the GitHub runners does, the libpq 13 of
+ * Rocky Linux 9 does not.  So nothing would wake the request until
+ * postgres_result_timeout ran out.  With nothing there yet, the look costs
+ * one PQconsumeInput().
+ */
+static void
+ngx_postgres_upstream_look_after_send(ngx_connection_t *pgxc)
+{
+    ngx_post_event(pgxc->read, &ngx_posted_events);
+}
+
+
 void
 ngx_postgres_process_events(ngx_http_request_t *r)
 {
@@ -1068,6 +1087,8 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
                 pgxc->log->action = "preparing statement on PostgreSQL database";
                 pgdt->state = state_db_get_prepare;
 
+                ngx_postgres_upstream_look_after_send(pgxc);
+
                 dd("returning NGX_DONE");
                 return NGX_DONE;
             }
@@ -1247,6 +1268,8 @@ ngx_postgres_upstream_query_sent(ngx_http_request_t *r, ngx_connection_t *pgxc,
 
     pgxc->log->action = "waiting for result from PostgreSQL database";
     pgdt->state = state_db_get_result;
+
+    ngx_postgres_upstream_look_after_send(pgxc);
 
     dd("returning NGX_DONE");
     return NGX_DONE;

@@ -6,6 +6,22 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **A request on a pooled connection whose server had gone away waited
+  out `postgres_result_timeout` and answered 504.**  The server's last
+  message and the end of the stream reach the socket together, the pool's
+  idle handler reads the message, and libpq looks for the end only at the
+  next read.  The libpq of the GitHub runners takes the write of the next
+  query on that socket for a success and keeps the error for that read;
+  the module then waited for the socket to become readable, and it had
+  been since before the query.  epoll does not report that twice.
+  `ci/reuse.sh` failed so on Ubuntu in both keepalive modes, with "upstream
+  timed out while waiting for result".  The module now looks at the
+  connection once more right after a query or a prepare has gone out, and
+  finds the end of the stream there: the request answers 500 at once.
+  `ci/reuse.sh` shows it with every libpq now, against `ci/fakepg.py`,
+  which ends the session but lets the write succeed; without the change
+  that request answered 504 after its 10s on Rocky Linux 9 as well.
+
 - **The build broke under clang with `-Werror`.**  clang could not see
   that the length a partial is put together into is always set before it
   is used, and `-Wconditional-uninitialized`, which nginx turns on for

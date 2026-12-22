@@ -39,6 +39,17 @@
 # That request may fail; a connection can die in the pool.  The worker may
 # not, and the request after it has to be answered on a new connection.
 #
+# Whether the write fails at once is up to libpq, though.  The libpq 13 of
+# Rocky Linux 9 says so while the query is sent; the libpq of the GitHub
+# runners takes the write for a success and keeps the error for the next
+# read.  The module then waited for the socket to become readable, which
+# it had been since before the query, and epoll does not say so twice:
+# the request waited out postgres_result_timeout and answered 504.  So the
+# same once more against ci/fakepg.py, which ends the session with the
+# same FATAL but leaves its socket open for writing, and the write
+# succeeds with every libpq.  That request has to fail at once, not time
+# out.
+#
 # Both keepalive modes are tried, each with a pool of its own: each has
 # its own way out of the pool.
 #
@@ -57,7 +68,8 @@
 # Needs the database ci/postgres.sh sets up, with its socket where that
 # script puts it, and psql, curl, ps and pgrep.
 #
-#     REUSE_PORT            where nginx listens, 18542 by default
+#     REUSE_PORT            where nginx listens, 18542 by default; the
+#                           socket of ci/fakepg.py is named after it too
 #     REUSE_SOCKET_DIR      the server's socket directory, by default the
 #                           one ci/postgres.sh starts it with
 #     REUSE_LOAD_MODULE     ngx_postgres_module.so, for a loadable build
@@ -76,6 +88,7 @@ DB=${PGDATABASE:-ngxtest}
 
 command -v curl > /dev/null || { echo "curl(1) is needed" >&2; exit 2; }
 command -v pgrep > /dev/null || { echo "pgrep(1) is needed" >&2; exit 2; }
+command -v python3 > /dev/null || { echo "python3(1) is needed" >&2; exit 2; }
 
 PSQL=$(command -v psql 2>/dev/null) || true
 if [ -z "$PSQL" ]; then
@@ -92,7 +105,7 @@ fi
 }
 
 rm -rf "$WORK"
-mkdir -p "$WORK/conf" "$WORK/logs" "$WORK/out" "$WORK/tmp"
+mkdir -p "$WORK/conf" "$WORK/logs" "$WORK/out" "$WORK/tmp" "$WORK/fake"
 
 fail=0
 note() {
@@ -152,6 +165,13 @@ for mode in single multi; do
             postgres_query \"select count(*) from pg_prepared_statements\";
             postgres_output value;
         }
+
+        location = /fake/$mode/pid {
+            postgres_pass fake_$mode;
+            postgres_query \"select pg_backend_pid()\";
+            postgres_output value;
+            postgres_result_timeout 10s;
+        }
 "
 done
 
@@ -194,6 +214,16 @@ http {
         postgres_keepalive max=1 mode=multi;
     }
 
+    upstream fake_single {
+        postgres_server unix:$WORK/fake port=$PORT dbname=fake user=fake;
+        postgres_keepalive max=1 mode=single;
+    }
+
+    upstream fake_multi {
+        postgres_server unix:$WORK/fake port=$PORT dbname=fake user=fake;
+        postgres_keepalive max=1 mode=multi;
+    }
+
     upstream roles_multi {
         postgres_server unix:$SOCKDIR port=$PGPORT dbname=$DB user=ci_reuse_a;
         postgres_server unix:$SOCKDIR port=$PGPORT dbname=postgres user=ci_reuse_b;
@@ -233,6 +263,9 @@ sql "create role ci_reuse_b login" > /dev/null
 "$NGINX" -t -c "$WORK/conf/nginx.conf" -p "$WORK" > "$WORK/out/t.log" 2>&1 ||
 	{ cat "$WORK/out/t.log"; exit 1; }
 
+python3 "$SRC/ci/fakepg.py" "$WORK/fake" "$PORT" > "$WORK/out/fakepg.out" 2>&1 &
+fake_pid=$!
+
 if [ "${REUSE_VALGRIND:-0}" = 1 ]; then
 	set -- valgrind -q --leak-check=full \
 		--suppressions="$SRC/valgrind.suppress" \
@@ -252,6 +285,8 @@ cleanup() {
 		kill -QUIT "$(cat "$WORK/logs/nginx.pid")" 2>/dev/null || true
 	fi
 	wait "$ngx_pid" 2>/dev/null || true
+	kill "$fake_pid" 2>/dev/null || true
+	wait "$fake_pid" 2>/dev/null || true
 	sql "drop role if exists ci_reuse_a" > /dev/null 2>&1 || true
 	sql "drop role if exists ci_reuse_b" > /dev/null 2>&1 || true
 }
@@ -261,6 +296,15 @@ trap 'exit 1' INT TERM
 answers() {
 	[ "$(curl -s --max-time 2 "http://127.0.0.1:$PORT/alive" 2>/dev/null)" = alive ]
 }
+fake_up() {
+	[ -S "$WORK/fake/.s.PGSQL.$PORT" ]
+}
+wait_for 100 fake_up || {
+	cat "$WORK/out/fakepg.out" >&2
+	echo "ci/reuse.sh: ci/fakepg.py did not come up" >&2
+	exit 1
+}
+
 wait_for 600 answers || {
 	cat "$WORK/out/nginx.out" "$WORK/logs/error.log" >&2 2>/dev/null
 	echo "ci/reuse.sh: nginx did not come up" >&2
@@ -298,6 +342,11 @@ alive() {
 
 gone() {
 	! ps -p "$1" > /dev/null 2>&1
+}
+
+# ended <session>: ci/fakepg.py has ended that session
+ended() {
+	[ "$(cat "$WORK/fake/ended" 2>/dev/null)" = "$1" ]
 }
 
 # said_fatal <n>: the FATAL is in the log n times, once per case so far
@@ -390,6 +439,65 @@ then
 	echo "  the next request was answered on backend $(body "$mode-next")"
 else
 	note "the next request answered $(code "$mode-next") \"$(body "$mode-next")\""
+fi
+
+echo "--- mode=$mode: the session ends, and the write still succeeds ---"
+
+cases=$((cases + 1))
+
+get "$mode-fake1" "/fake/$mode/pid"
+get "$mode-fake2" "/fake/$mode/pid"
+session=$(body "$mode-fake1")
+if [ "$(code "$mode-fake1")" != 200 ] || [ -z "$session" ] ||
+	[ "$(body "$mode-fake2")" != "$session" ]
+then
+	note "ci/fakepg.py: \"$session\" and \"$(body "$mode-fake2")\", not one session twice"
+	continue
+fi
+echo "  two requests ran in session $session"
+
+w=$(worker)
+[ -n "$w" ] || { note "no worker to stop"; continue; }
+
+kill -STOP "$w"
+stopped=$w
+
+rm -f "$WORK/fake/ended"
+: > "$WORK/fake/end"
+wait_for 100 ended "$session" ||
+	note "ci/fakepg.py did not end session $session"
+
+kill -CONT "$w"
+stopped=
+wait_for 100 said_fatal "$cases" ||
+	echo "  (the idle handler did not log the FATAL; going on all the same)"
+
+started=$(date +%s)
+get "$mode-fakedead" "/fake/$mode/pid"
+took=$(($(date +%s) - started))
+case $(code "$mode-fakedead") in
+500 | 502)
+	echo "  the request in the ended session answered $(code "$mode-fakedead") after ${took}s"
+	;;
+*)
+	note "the request in the ended session got \"$(code "$mode-fakedead")\" after ${took}s"
+	;;
+esac
+
+if alive "$w"; then
+	echo "  worker $w is still there"
+else
+	note "worker $w is gone after the request in the ended session"
+fi
+
+get "$mode-fakenext" "/fake/$mode/pid"
+if [ "$(code "$mode-fakenext")" = 200 ] &&
+	[ -n "$(body "$mode-fakenext")" ] &&
+	[ "$(body "$mode-fakenext")" != "$session" ]
+then
+	echo "  the next request ran in session $(body "$mode-fakenext")"
+else
+	note "the next request answered $(code "$mode-fakenext") \"$(body "$mode-fakenext")\""
 fi
 
 done
