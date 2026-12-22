@@ -1,0 +1,289 @@
+# vi:ft=perl
+#
+# The prepared path: a query that starts with a colon is sent as a prepared
+# statement, and :name in it binds the nginx variable $name as a parameter.
+#
+# Reads the rows ci/postgres.sh puts in the database:
+#
+#     cats     (1, 'bob', 4), (2, NULL, 3), (3, 'tom', NULL)
+#
+# and the last block creates and drops a table "shape" of its own.
+#
+# The blocks at the end look at the connection rather than the answer.
+# Prepared statements belong to a connection, the module keeps a table of
+# the ones it prepared on each, and that table travels with the connection
+# through the keepalive pool.  postgres_keepalive max=1 there makes every
+# request of a block use the same connection, so what one request left in
+# the table is what the next one finds.
+
+use Test::Nginx::Socket 'no_plan';
+use Config;
+
+repeat_each(2);
+
+# The name the module gives the statement for a query: "ngxp" and
+# ngx_hash_key() of the query as sent, key * 31 + byte, in an ngx_uint_t,
+# which is as wide as a pointer.
+sub statement_name {
+    my ($query) = @_;
+    require Math::BigInt;
+    # a BigInt, not 2 ** 64: that is a floating point number, and BigInt
+    # takes it at the precision it prints with
+    my $mod = Math::BigInt->new(2)->bpow($Config{ptrsize} * 8);
+    my $key = Math::BigInt->new(0);
+    for my $c (unpack 'C*', $query) {
+        $key = ($key * 31 + $c) % $mod;
+    }
+    return "ngxp$key";
+}
+
+our $impostor = statement_name('select name from cats where id = $1');
+
+run_tests();
+
+__DATA__
+
+=== TEST 1: a parameter without a type is text
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select id from cats where name = :arg_name";
+        postgres_output value;
+    }
+--- request
+GET /t?name=tom
+--- response_body chop
+3
+
+
+
+=== TEST 2: a typed parameter
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select name from cats where id = :i:arg_id";
+        postgres_output value;
+    }
+--- request
+GET /t?id=1
+--- response_body chop
+bob
+
+
+
+=== TEST 3: every type letter, and what the server makes of it
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select concat_ws(',', pg_typeof(:t:arg_a), pg_typeof(:s:arg_b), pg_typeof(:i:arg_c), pg_typeof(:d:arg_d), pg_typeof(:n:arg_e), pg_typeof(:f:arg_f), pg_typeof(:b:arg_g), pg_typeof(:j:arg_h))";
+        postgres_output value;
+    }
+--- request
+GET /t?a=x&b=y&c=1&d=2&e=3&f=1.5&g=t&h=1
+--- response_body chop
+text,text,integer,integer,integer,double precision,boolean,json
+
+
+
+=== TEST 4: the same name twice is one parameter
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select :i:arg_n + :i:arg_n";
+        postgres_output value;
+    }
+--- request
+GET /t?n=21
+--- response_body chop
+42
+
+
+
+=== TEST 5: a variable that is not there is NULL
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select coalesce(:arg_none, 'was null')";
+        postgres_output value;
+    }
+--- request
+GET /t
+--- response_body chop
+was null
+
+
+
+=== TEST 6: a double colon is a cast and is left alone
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select :i:arg_id::text || '!'";
+        postgres_output value;
+    }
+--- request
+GET /t?id=7
+--- response_body chop
+7!
+
+
+
+=== TEST 7: a value is bound, never spliced into the query
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select count(*) from cats where name = :arg_name";
+        postgres_output value;
+    }
+--- request
+GET /t?name=x'or'1'='1
+--- response_body chop
+0
+
+
+
+=== TEST 8: a pooled connection prepares a statement once and then reuses it
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+        postgres_keepalive max=1;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select name from cats where id = :i:arg_id";
+        postgres_output value;
+    }
+
+    # a plain query, so that it does not count itself
+    location = /count {
+        postgres_pass pg;
+        postgres_query "select count(*) from pg_prepared_statements";
+        postgres_output value;
+    }
+--- request eval
+["GET /t?id=1", "GET /t?id=3", "GET /count", "GET /t?id=1"]
+--- response_body eval
+["bob", "tom", "1", "bob"]
+--- no_error_log
+failed to prepare statement
+does not exist
+
+
+
+=== TEST 9: a prepare that fails leaves nothing behind on the connection
+The connection already holds a statement under the very name the module is
+going to ask for, so its prepare fails with "already exists" while the
+query itself is fine and goes out with its parameters.  The connection
+stays in the pool.  Had the failed prepare been remembered, the next request
+would run the statement that is there, which answers "impostor".
+
+The count at the end says the collision really happened: one statement on
+the connection, the impostor.  Had the module picked another name, its own
+would be there as well.  The deallocate first is for the second round of
+repeat_each, which finds the impostor from the first one still on the
+connection.
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+        postgres_keepalive max=1;
+    }
+--- config eval
+"
+    location = /forget {
+        postgres_pass pg;
+        postgres_query \"deallocate all\";
+        postgres_output none;
+    }
+
+    location = /impostor {
+        postgres_pass pg;
+        postgres_query \"prepare $::impostor (int) as select 'impostor'::text\";
+        postgres_output none;
+    }
+
+    location = /t {
+        postgres_pass pg;
+        postgres_query \":select name from cats where id = :i:arg_id\";
+        postgres_output value;
+    }
+
+    location = /count {
+        postgres_pass pg;
+        postgres_query \"select count(*) from pg_prepared_statements\";
+        postgres_output value;
+    }
+"
+--- request eval
+["GET /forget", "GET /impostor", "GET /t?id=1", "GET /t?id=3", "GET /t?id=1", "GET /count"]
+--- response_body eval
+["", "", "bob", "tom", "bob", "1"]
+--- no_error_log
+[alert]
+
+
+
+=== TEST 10: a table dropped and created again under a prepared statement
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+        postgres_keepalive max=1;
+    }
+--- config
+    location = /drop {
+        postgres_pass pg;
+        postgres_query "drop table if exists shape";
+        postgres_output none;
+    }
+
+    location = /old {
+        postgres_pass pg;
+        postgres_query "create table shape as select 1 as id, 'old'::text as what";
+        postgres_output none;
+    }
+
+    location = /new {
+        postgres_pass pg;
+        postgres_query "create table shape as select 1 as id, 'new'::text as what";
+        postgres_output none;
+    }
+
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select what from shape where id = :i:arg_id";
+        postgres_output value;
+    }
+--- request eval
+["GET /drop", "GET /old", "GET /t?id=1", "GET /drop", "GET /new", "GET /t?id=1", "GET /drop"]
+--- response_body eval
+["", "", "old", "", "", "new", ""]
+--- no_error_log
+failed to prepare statement
+prepared statement "ngxp

@@ -34,6 +34,24 @@ Newest first.  Dates are release dates.
   binaries are mismatched`, taking Build & Test, A/UBSan and Valgrind
   down together.
 
+### Added
+
+- The prepared path is written down and tested.  A query that starts with a
+  colon binds `:name` as the variable `$name`, with a type letter in
+  `:i:name` and the rest of the syntax the README now lists; none of it was
+  documented, and before this release no test sent a query down it.
+  `t/prepared.t` covers every type letter, a name used twice, a missing
+  variable, a cast, a value that would break the query if it were spliced
+  in, and what a pooled connection keeps: a statement prepared once and
+  reused, a prepare that fails and leaves nothing behind, and a table
+  dropped and created again under a prepared statement.
+
+  The README also says what the tests found and this release does not
+  change: `select *` under a statement on a pooled connection fails once
+  per connection after the table gains a column, and two forms that read
+  the query from `$sql` or a piece of it from `$meta` kill the worker when
+  that variable is missing.
+
 ## 1.0.0 (2026-10-13)
 
 ### Fixed

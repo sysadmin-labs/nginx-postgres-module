@@ -95,6 +95,60 @@ location = /cats {
 A request whose method has no query, and where a method list was given,
 gets a `405`.
 
+#### Prepared statements
+
+A query that starts with a colon is sent as a prepared statement.  The
+colon is not part of the query, and inside it `:name` stands for the nginx
+variable `$name`, which goes to the server as a parameter and is never
+written into the query text:
+
+```nginx
+location = /cat {
+    postgres_pass database;
+    postgres_query ":select name from cats where id = :i:arg_id";
+    postgres_output value;
+}
+```
+
+- `:name` is a parameter of type `text`.  A name is letters, digits and
+  `_`, so `:arg_id` is `$arg_id` and `:cookie_session` is
+  `$cookie_session`.
+- `:x:name` gives it a type: `t` or `s` for `text`; `i`, `d` or `n` for
+  `integer`; `f` for `double precision`; `b` for `boolean`; `j` for
+  `json`.  Any other letter leaves the type to the server.  It also means a
+  one-letter name is never followed by a colon: `:a:` is read as a type.
+- `::` is a cast and stays what it is, as in `:i:arg_id::text`.
+- The same name twice is one parameter.
+- A variable that does not exist, such as an argument the request did not
+  send, is NULL.  An argument sent empty is an empty string, which an
+  `integer` parameter refuses with a `500`.
+- The value goes to the server as nginx has it.  `$arg_` variables are not
+  URL-decoded, so `?name=a%20b` binds `a%20b`.
+- No more than 30 different names in one query.  The module does not check
+  that limit.
+
+A connection prepares a statement the first time it sees the query and
+uses it from then on, for as long as the connection lives in the pool.  It
+remembers up to 256 of them; a query beyond that goes out with its
+parameters, unprepared.  A prepare that fails is not remembered, and that
+request sends its query with its parameters instead.
+
+A prepared statement keeps the result columns it was planned with.  A
+`select *` from a table that has gained a column since fails once on each
+pooled connection that prepared it, with `cached plan must not change
+result type` and a `500`; that connection is closed, and the next one
+prepares the statement again.  A statement that names its columns is
+planned anew without an error, even when the table was dropped and created
+again under it.
+
+Two more forms are in the code, are not covered by the tests and should not
+be used.  A query of nothing but a colon and a lowercase word, `:list`,
+takes its text from `$sql`.  `:@:key` inserts the value under `key` of a
+JSON object in `$meta`, written `{"key":"..."}` with no space after the
+colon, and replaces any `$variable` in that value as it stands, unescaped,
+which makes it text in the query and not a parameter.  Both kill the worker
+when `$sql`, `$meta` or the key is missing.
+
 ### postgres\_output
 
 **syntax:** `postgres_output rds | text | value | binary_value | json | hex | none`
