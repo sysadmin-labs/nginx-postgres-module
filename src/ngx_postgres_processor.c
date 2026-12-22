@@ -253,104 +253,277 @@ done:
 }
 
 
+int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data,
+    int len, int *paramnum, Oid *types, char **values, char **names);
+
+
 bool is_variable_character(char *p) {
     return ((*p >= '0' && *p <= '9') ||
             (*p >= 'a' && *p <= 'z') ||
             (*p >= 'A' && *p <= 'Z') || *p == '_');
 }
-char * find_query_in_json(ngx_http_request_t *r, u_char *data, ngx_int_t length) {
-    //fprintf(stdout, "Looking for %s\n", data);
-
-    u_char *p = data;
-
-
-    ngx_str_t meta_variable = ngx_string("meta");
-    ngx_uint_t meta_variable_hash = ngx_hash_key(meta_variable.data, meta_variable.len);
-    ngx_http_variable_value_t *raw_meta = ngx_http_get_variable( r, &meta_variable, meta_variable_hash  );
-
-    u_char *m = raw_meta->data;
-    //fprintf(stdout, "Looking for %s\n", data);
-    //fprintf(stdout, "Looking for %s\n", raw_meta->data);
-    for (; m < raw_meta->data + raw_meta->len; m++) {
-        if (*m == '"') {
-            ngx_int_t i = 0;
+/* How deep partials may name further partials.  One that names itself
+ * would otherwise recurse until the stack runs out.
+ */
+#define NGX_POSTGRES_MAX_PARTIAL_DEPTH  8
 
 
-            for (; i < length - 2; i++)
-                if (*(m + 1 + i) != *(p + i + 1))
-                    break;
+typedef struct {
+    ngx_str_t   key;
+    ngx_str_t   text;
+} ngx_postgres_partial_t;
 
 
-            if (i == length - 2 && *(m + i + 1) == '"') {
+/* Put a partial together from its value in $meta, v up to e: a "$name" in
+ * it is replaced by the value of that variable, as it stands, and "\u000A"
+ * by a newline; the backslash of any other "\u" is dropped.  Both passes
+ * are bounded by the buffer the first one measured, so a variable whose
+ * value changes in between cannot write past it.
+ */
+static ngx_int_t
+ngx_postgres_partial_expand(ngx_http_request_t *r, u_char *v, u_char *e,
+    ngx_str_t *out)
+{
+    ngx_http_variable_value_t  *vv;
+    ngx_str_t                   name;
+    u_char                     *c, *z, *buf;
+    size_t                      n, size;
+    ngx_uint_t                  pass;
 
+    buf = NULL;
+    size = 0;
 
-                u_char *j = m + i + 4;
-                while (*j != '"' && *j != '\0') {
-                    if (*j == '\\') {
-                        j++;
-                    }
-                    j++;
+    for (pass = 0; pass < 2; pass++) {
+        n = 0;
+
+        for (c = v; c < e; /* void */) {
+            if (*c == '$') {
+                for (z = c + 1; z < e && is_variable_character((char *) z); z++) {
+                    /* void */
                 }
 
-                u_char *c = m + i + 4;
+                name.data = c + 1;
+                name.len = z - (c + 1);
+                c = z;
 
-                int written = 0;
-
-
-                char *query = ngx_pnalloc(r->pool, j - c + 1);
-                if (query == NULL) {
-                    dd("returning NGX_ERROR");
-                    return NULL;
+                if (name.len == 0) {
+                    continue;
                 }
 
+                vv = ngx_http_get_variable(r, &name,
+                                           ngx_hash_key(name.data, name.len));
+                if (vv == NULL) {
+                    return NGX_ERROR;
+                }
 
-                while (c < j) {
-                    if (*c == '$') {
-                        u_char *z = c + 1;
-                        while (is_variable_character((char*)z))
-                            z++;
+                if (vv->not_found || vv->len == 0) {
+                    continue;
+                }
 
-
-                        ngx_str_t url_variable;
-
-                        url_variable.data = c + 1;
-                        url_variable.len = z - (c + 1);
-
-//                        fprintf(stdout, "replacing variable in sql query %s \n %d \n", c + 1, z - (c + 1));
-
-                        ngx_str_t param_variable = url_variable;
-                        ngx_uint_t param_variable_hash = ngx_hash_key(param_variable.data, param_variable.len);
-                        ngx_http_variable_value_t *raw_param = ngx_http_get_variable( r, &param_variable, param_variable_hash  );
-
-
-                        ngx_uint_t k;
-                        for (k = 0; k < raw_param->len; k++) {
-                            query[written++] = raw_param->data[k];
-                        }
-                        c = z;
-                        continue;
-
-                    } else if (*c == '\\' && *(c + 1) == 'u') {
-                        if (*(c + 2) == '0' && *(c + 3) == '0' && *(c + 4) == '0' && *(c + 5) == 'A') {
-                            query[written++] = '\n';
-                            c += 5;
-                        }
-                    } else {
-                        query[written++] = *c;
+                if (buf) {
+                    if (n + vv->len > size) {
+                        return NGX_ERROR;
                     }
+                    ngx_memcpy(buf + n, vv->data, vv->len);
+                }
+
+                n += vv->len;
+                continue;
+            }
+
+            if (*c == '\\' && e - c > 1 && c[1] == 'u') {
+                if (e - c > 5 && c[2] == '0' && c[3] == '0' && c[4] == '0'
+                    && c[5] == 'A')
+                {
+                    if (buf) {
+                        if (n + 1 > size) {
+                            return NGX_ERROR;
+                        }
+                        buf[n] = '\n';
+                    }
+                    n++;
+                    c += 6;
+
+                } else {
                     c++;
                 }
-                query[written] = '\0';
 
-                //fprintf(stdout, "query is now %s", query);
-                return query;
+                continue;
+            }
 
+            if (buf) {
+                if (n + 1 > size) {
+                    return NGX_ERROR;
+                }
+                buf[n] = *c;
+            }
+            n++;
+            c++;
+        }
+
+        if (buf == NULL) {
+            size = n;
+
+            /* one byte more, the parser after this may look at it */
+            buf = ngx_pnalloc(r->pool, size + 1);
+            if (buf == NULL) {
+                return NGX_ERROR;
             }
         }
     }
-    return NULL;
+
+    buf[n] = '\0';
+
+    out->data = buf;
+    out->len = n;
+
+    return NGX_OK;
 }
 
+
+/* Look up the partial ":@:key" in $meta, which holds a JSON object written
+ * {"key":"value",...}, with no space around the colon.  The value is SQL:
+ * generate_prepared_query() reads it like the rest of the query, :name
+ * parameters included.  NGX_DECLINED and a line in the log when $meta or
+ * the key is not there.  The key is made of letters, digits and "_" only,
+ * which is what makes it safe to log.
+ *
+ * A partial is put together once per request and remembered, so that the
+ * two passes of generate_prepared_query() see the same text.
+ */
+static ngx_int_t
+ngx_postgres_partial(ngx_http_request_t *r, u_char *key, size_t klen,
+    ngx_str_t *out)
+{
+    static ngx_str_t             meta_name = ngx_string("meta");
+    ngx_http_variable_value_t   *meta;
+    ngx_postgres_ctx_t          *pgctx;
+    ngx_postgres_partial_t      *part;
+    ngx_uint_t                   i;
+    u_char                      *m, *j, *end;
+    int                          show;
+
+    show = (int) ngx_min(klen, 64);
+
+    pgctx = ngx_http_get_module_ctx(r, ngx_postgres_module);
+
+    if (pgctx->partials) {
+        part = pgctx->partials->elts;
+        for (i = 0; i < pgctx->partials->nelts; i++) {
+            if (part[i].key.len == klen
+                && ngx_strncmp(part[i].key.data, key, klen) == 0)
+            {
+                *out = part[i].text;
+                return NGX_OK;
+            }
+        }
+
+    } else {
+        pgctx->partials = ngx_array_create(r->pool, 2,
+                                           sizeof(ngx_postgres_partial_t));
+        if (pgctx->partials == NULL) {
+            return NGX_ERROR;
+        }
+    }
+
+    meta = ngx_http_get_variable(r, &meta_name,
+                                 ngx_hash_key(meta_name.data, meta_name.len));
+    if (meta == NULL) {
+        return NGX_ERROR;
+    }
+
+    if (meta->not_found || meta->len == 0) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "postgres: \"$meta\" is not set, for the partial"
+                      " \":@:%*s\"", show, key);
+        return NGX_DECLINED;
+    }
+
+    end = meta->data + meta->len;
+
+    for (m = meta->data; m < end; m++) {
+        if (*m != '"' || (size_t) (end - m) < klen + 4) {
+            continue;
+        }
+
+        if (ngx_strncmp(m + 1, key, klen) != 0 || m[klen + 1] != '"'
+            || m[klen + 2] != ':' || m[klen + 3] != '"')
+        {
+            continue;
+        }
+
+        for (j = m + klen + 4; j < end && *j != '"'; j++) {
+            if (*j == '\\' && j + 1 < end) {
+                j++;
+            }
+        }
+
+        if (j == end) {
+            break;
+        }
+
+        part = ngx_array_push(pgctx->partials);
+        if (part == NULL) {
+            return NGX_ERROR;
+        }
+
+        part->key.data = key;
+        part->key.len = klen;
+
+        if (ngx_postgres_partial_expand(r, m + klen + 4, j, &part->text)
+            != NGX_OK)
+        {
+            pgctx->partials->nelts--;
+            return NGX_ERROR;
+        }
+
+        *out = part->text;
+        return NGX_OK;
+    }
+
+    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                  "postgres: \"$meta\" has no partial \":@:%*s\"", show, key);
+
+    return NGX_DECLINED;
+}
+
+
+/* A partial in either pass of generate_prepared_query(): look it up, keep
+ * count of how deep this is, and hand back what it comes to, or -1.
+ */
+static int
+ngx_postgres_partial_generate(ngx_http_request_t *r, char *query, u_char *key,
+    size_t klen, int *paramnum, Oid *types, char **values, char **names)
+{
+    ngx_postgres_ctx_t  *pgctx;
+    ngx_str_t            sub;
+    int                  rc;
+
+    pgctx = ngx_http_get_module_ctx(r, ngx_postgres_module);
+
+    if (pgctx->partial_depth == NGX_POSTGRES_MAX_PARTIAL_DEPTH) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "postgres: the partial \":@:%*s\" is nested more than"
+                      " %d deep", (int) ngx_min(klen, 64), key,
+                      NGX_POSTGRES_MAX_PARTIAL_DEPTH);
+        return -1;
+    }
+
+    if (ngx_postgres_partial(r, key, klen, &sub) != NGX_OK) {
+        return -1;
+    }
+
+    pgctx->partial_depth++;
+    rc = generate_prepared_query(r, query, sub.data, sub.len, paramnum,
+                                 types, values, names);
+    pgctx->partial_depth--;
+
+    return rc;
+}
+
+/* Returns the length of the query, or -1 when a partial is missing; the
+ * reason is in the log then.
+ */
 int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, int len, int *paramnum, Oid *types, char **values, char **names) {
     // compute size for placeholders
     u_char *p = data;
@@ -371,10 +544,10 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                         f++;
                     size -= f - p - 1; // :name
 
-                    //fprintf(stdout, "Length is %d %s\n", f - p, p);
-                    char *subquery = find_query_in_json(r, p, f - p + 1);
-
-                    int newsize = generate_prepared_query(r, NULL, (u_char *) subquery, strlen(subquery), paramnum, types, values, names);
+                    int newsize = ngx_postgres_partial_generate(r, NULL, p + 1, f - p - 1, paramnum, types, values, names);
+                    if (newsize < 0) {
+                        return -1;
+                    }
                     size += newsize; // expanded :sql
                 } else {
                     // typed param
@@ -431,11 +604,12 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                     while (is_variable_character((char*)f))
                         f++;
 
-                    //fprintf(stdout, "Length is %d %s\n", f - p, p);
-                    char *subquery = find_query_in_json(r, p, f - p + 1);
-
                     // copy middle side
-                    counter += generate_prepared_query(r, query + counter, (u_char *) subquery, strlen(subquery), paramnum, types, values, names);
+                    int sublen = ngx_postgres_partial_generate(r, query + counter, p + 1, f - p - 1, paramnum, types, values, names);
+                    if (sublen < 0) {
+                        return -1;
+                    }
+                    counter += sublen;
 
 
                     //fprintf(stdout, "Query after subquery %s\n", query);
@@ -530,6 +704,104 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
     return size;
 }
 
+/* Turn a query that starts with a colon into the text, types and values of
+ * a prepared statement.  This runs from the peer's init, once per request
+ * and before any connection is asked for, so that a query that cannot be
+ * built ends the request with a 500 from there; later, inside the
+ * connection code, there is no clean way to do that.
+ */
+ngx_int_t
+ngx_postgres_upstream_build_prepared(ngx_http_request_t *r,
+    ngx_postgres_upstream_peer_data_t *pgdt)
+{
+    static ngx_str_t            action_name = ngx_string("action");
+    static ngx_str_t            sql_name = ngx_string("sql");
+    ngx_http_variable_value_t  *vv;
+    Oid                        *Types;
+    const char                **Values;
+    const char                 *Names[NGX_POSTGRES_MAX_PARAMS];
+    u_char                     *start, *query;
+    int                         len, i, paramnum, size;
+
+    Types = ngx_palloc(r->pool, NGX_POSTGRES_MAX_PARAMS * sizeof(Oid));
+    Values = ngx_palloc(r->pool,
+                        NGX_POSTGRES_MAX_PARAMS * sizeof(const char *));
+    if (Types == NULL || Values == NULL) {
+        return NGX_ERROR;
+    }
+
+    start = pgdt->query.data + 1;
+    len = pgdt->query.len - 1;
+
+    /* A colon and a lowercase word and nothing else, ":list", puts the
+     * word into $action and takes the query from $sql.
+     */
+    for (i = 0; i < len && start[i] >= 'a' && start[i] <= 'z'; i++) {
+        /* void */
+    }
+
+    if (len > 0 && i == len) {
+        vv = ngx_http_get_variable(r, &action_name,
+                                   ngx_hash_key(action_name.data,
+                                                action_name.len));
+        if (vv == NULL) {
+            return NGX_ERROR;
+        }
+
+        vv->data = start;
+        vv->len = len;
+        vv->valid = 1;
+        vv->not_found = 0;
+
+        vv = ngx_http_get_variable(r, &sql_name,
+                                   ngx_hash_key(sql_name.data, sql_name.len));
+        if (vv == NULL) {
+            return NGX_ERROR;
+        }
+
+        if (vv->not_found || vv->len == 0) {
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "postgres: \":%*s\" takes its query from \"$sql\","
+                          " which is not set", ngx_min(len, 64), start);
+            return NGX_ERROR;
+        }
+
+        start = vv->data;
+        len = vv->len;
+    }
+
+    /* measure, then write */
+    paramnum = 0;
+    size = generate_prepared_query(r, NULL, start, len, &paramnum, NULL, NULL,
+                                   (char **) &Names);
+    if (size < 0) {
+        return NGX_ERROR;
+    }
+
+    query = ngx_pnalloc(r->pool, size + 1);
+    if (query == NULL) {
+        return NGX_ERROR;
+    }
+
+    paramnum = 0;
+    if (generate_prepared_query(r, (char *) query, start, len, &paramnum,
+                                Types, (char **) Values, (char **) &Names)
+        < 0)
+    {
+        return NGX_ERROR;
+    }
+
+    pgdt->prepare.query = (char *) query;
+    pgdt->prepare.len = ngx_strlen(query);
+    pgdt->prepare.hash = ngx_hash_key(query, pgdt->prepare.len);
+    pgdt->prepare.types = Types;
+    pgdt->prepare.values = Values;
+    pgdt->prepare.nparams = paramnum;
+
+    return NGX_OK;
+}
+
+
 ngx_int_t
 ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
     ngx_postgres_upstream_peer_data_t *pgdt)
@@ -544,67 +816,13 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
 
 
 
-    u_char *p = pgdt->query.data;
-    // run query substitution
-    if (*p == ':') {
-        /* The types and values have to outlive this call.  A statement
-         * that is not prepared yet goes out as a Prepare message first, and
-         * the query that uses them is sent only once the server has
-         * answered that, from ngx_postgres_upstream_get_prepare().  So
-         * they come from the request pool and not from this stack frame.
-         */
-        Oid         *Types;
-        const char **Values;
-        const char  *Names[NGX_POSTGRES_MAX_PARAMS];
+    if (pgdt->prepare.query) {
+        Oid         *Types = pgdt->prepare.types;
+        const char **Values = pgdt->prepare.values;
+        int          paramnum = pgdt->prepare.nparams;
 
-        Types = ngx_palloc(r->pool, NGX_POSTGRES_MAX_PARAMS * sizeof(Oid));
-        Values = ngx_palloc(r->pool,
-                            NGX_POSTGRES_MAX_PARAMS * sizeof(const char *));
-        if (Types == NULL || Values == NULL) {
-            dd("returning NGX_ERROR");
-            return NGX_ERROR;
-        }
+        query = (u_char *) pgdt->prepare.query;
 
-        // when query is :index, set $action to and read $sql
-        u_char *start = pgdt->query.data + 1;
-        int len = pgdt->query.len - 1;
-        int i = 0;
-        while (*(start + i) >= 'a' && *(start + i) <= 'z' && i < len) {
-            if (i == len - 1) {
-                ngx_str_t meta_variable = ngx_string("action");
-                ngx_uint_t meta_variable_hash = ngx_hash_key(meta_variable.data, meta_variable.len);
-                ngx_http_variable_value_t *meta_data = ngx_http_get_variable( r, &meta_variable, meta_variable_hash  );
-                meta_data->data = start;
-                meta_data->len = len;
-
-                ngx_str_t sql_variable = ngx_string("sql");
-                ngx_uint_t sql_variable_hash = ngx_hash_key(sql_variable.data, sql_variable.len);
-                ngx_http_variable_value_t *sql_data = ngx_http_get_variable( r, &sql_variable, sql_variable_hash  );
-
-                start = sql_data->data;
-                len = sql_data->len;
-                break;
-            }
-            i++;
-        }
-
-        // measure and alloc new query
-        int paramnum = 0;
-        int prepared_query_size = generate_prepared_query(r, NULL, start, len, &paramnum, NULL, NULL, (char **) &Names);
-        //fprintf(stdout, "prepared query size: %d \n", prepared_query_size);
-        query = ngx_pnalloc(r->pool, prepared_query_size + 1);
-        if (query == NULL) {
-            dd("returning NGX_ERROR");
-            return NGX_ERROR;
-        }
-
-        // generate prepared query
-        paramnum = 0;
-        generate_prepared_query(r, (char *) query, start, len, &paramnum, Types, (char **) Values, (char **) &Names);
-        //fprintf(stdout, "prepared query: [%d] %s \n", paramnum, query);
-
-        //for (int i = 0; i < paramnum; i++)
-        //    fprintf(stdout, "Prepared param #%d [%d] %s %p \n", i, Types[i], Values[i], Values[i]);
         /* Prepared statements are remembered per connection, by hash, in a
          * table of NGX_POSTGRES_MAX_STATEMENTS entries.  Three things about
          * this used to be wrong.
@@ -641,8 +859,8 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
          * statement is named after its slot, which no other one on the
          * connection has.
          */
-        size_t      query_len = ngx_strlen(query);
-        ngx_uint_t  prepared_hash = ngx_hash_key(query, query_len);
+        size_t      query_len = pgdt->prepare.len;
+        ngx_uint_t  prepared_hash = pgdt->prepare.hash;
         ngx_uint_t  n, matched = 0;
 
         for (n = 0;
@@ -707,12 +925,7 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
                     return NGX_ERROR;
                 }
 
-                pgdt->prepare.query = (char *) query;
                 pgdt->prepare.name = prepared_name;
-                pgdt->prepare.types = Types;
-                pgdt->prepare.values = Values;
-                pgdt->prepare.nparams = paramnum;
-                pgdt->prepare.hash = prepared_hash;
                 pgdt->prepare.slot = n;
                 pgdt->prepare.ok = 0;
                 pgdt->prepare.failed = 0;
@@ -835,7 +1048,7 @@ ngx_postgres_upstream_get_prepare(ngx_http_request_t *r, ngx_connection_t *pgxc,
          * that lives as long as the connection does.  A connection without
          * a pool has nowhere to keep it, and is not used further.
          */
-        size_t   len = ngx_strlen(pp->query);
+        size_t   len = pp->len;
         u_char  *text = NULL;
 
         if (pgxc->pool) {

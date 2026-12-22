@@ -219,6 +219,12 @@ ngx_postgres_upstream_init_peer(ngx_http_request_t *r,
     /* set $postgres_query */
     pgctx->var_query = pgdt->query;
 
+    if (pgdt->query.len && pgdt->query.data[0] == ':'
+        && ngx_postgres_upstream_build_prepared(r, pgdt) != NGX_OK)
+    {
+        goto failed;
+    }
+
     dd("returning NGX_OK");
     return NGX_OK;
 

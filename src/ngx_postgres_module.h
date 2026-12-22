@@ -195,6 +195,9 @@ typedef struct {
     ngx_array_t                        *variables;
     ngx_int_t                           status;
     PGresult                           *res;
+    /* the partials of a prepared query, see ngx_postgres_partial() */
+    ngx_array_t                        *partials;
+    ngx_uint_t                          partial_depth;
 } ngx_postgres_ctx_t;
 
 

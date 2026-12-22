@@ -308,3 +308,146 @@ by the hash alone took the second for the first and answered "Aa" to both.
 ["Aa", "BB", "Aa", "BB", "2"]
 --- no_error_log
 failed to prepare statement
+
+
+
+=== TEST 12: a query of nothing but a colon and a word reads $sql
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        set $sql "select name from cats where id = :i:arg_id";
+        postgres_pass pg;
+        postgres_query ":list";
+        postgres_output value;
+    }
+--- request
+GET /t?id=3
+--- response_body chop
+tom
+
+
+
+=== TEST 13: ... and answers 500 when there is no $sql
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":list";
+        postgres_output value;
+    }
+--- request
+GET /t
+--- error_code: 500
+--- error_log
+postgres: ":list" takes its query from "$sql", which is not set
+
+
+
+=== TEST 14: a partial from $meta, with a parameter of its own
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        set $meta "{\"cond\":\"id = :i:arg_id\"}";
+        postgres_pass pg;
+        postgres_query ":select name from cats where :@:cond";
+        postgres_output value;
+    }
+--- request
+GET /t?id=1
+--- response_body chop
+bob
+
+
+
+=== TEST 15: a partial when there is no $meta
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select name from cats where :@:cond";
+        postgres_output value;
+    }
+--- request
+GET /t?id=1
+--- error_code: 500
+--- error_log
+postgres: "$meta" is not set, for the partial ":@:cond"
+
+
+
+=== TEST 16: a partial that $meta does not have
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        set $meta "{\"cond\":\"id = :i:arg_id\"}";
+        postgres_pass pg;
+        postgres_query ":select name from cats where :@:other";
+        postgres_output value;
+    }
+--- request
+GET /t?id=1
+--- error_code: 500
+--- error_log
+postgres: "$meta" has no partial ":@:other"
+
+
+
+=== TEST 17: a variable in a partial is replaced by a longer value
+The partial is SQL, and $arg_id in it is text put into it, not a parameter.
+The buffer for it used to be as long as the partial as written, so a value
+longer than "$arg_id" was written past its end.  $dollar is how a literal
+dollar sign gets into $meta: "set" would replace the variable itself.
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+
+    geo $dollar {
+        default "$";
+    }
+--- config
+    location = /t {
+        set $meta "{\"cond\":\"id = ${dollar}arg_id\"}";
+        postgres_pass pg;
+        postgres_query ":select name from cats where :@:cond";
+        postgres_output value;
+    }
+--- request
+GET /t?id=0000000000000001
+--- response_body chop
+bob
+
+
+
+=== TEST 18: a partial that names itself
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        set $meta "{\"cond\":\":@:cond\"}";
+        postgres_pass pg;
+        postgres_query ":select name from cats where :@:cond";
+        postgres_output value;
+    }
+--- request
+GET /t
+--- error_code: 500
+--- error_log
+postgres: the partial ":@:cond" is nested more than 8 deep

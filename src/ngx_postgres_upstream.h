@@ -47,6 +47,7 @@ typedef enum {
 
 typedef struct {
     char                              *query;
+    size_t                             len;
     char                              *name;
     Oid                               *types;
     const char                       **values;

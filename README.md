@@ -141,13 +141,29 @@ prepares the statement again.  A statement that names its columns is
 planned anew without an error, even when the table was dropped and created
 again under it.
 
-Two more forms are in the code, are not covered by the tests and should not
-be used.  A query of nothing but a colon and a lowercase word, `:list`,
-takes its text from `$sql`.  `:@:key` inserts the value under `key` of a
-JSON object in `$meta`, written `{"key":"..."}` with no space after the
-colon, and replaces any `$variable` in that value as it stands, unescaped,
-which makes it text in the query and not a parameter.  Both kill the worker
-when `$sql`, `$meta` or the key is missing.
+Two more forms build the query out of variables.  A query of nothing but a
+colon and a lowercase word, `:list`, takes its text from `$sql` and puts the
+word into `$action`.  `:@:key` puts in the value under `key` of a JSON
+object in `$meta`, written `{"key":"..."}` with no space after the colon; a
+partial may hold partials of its own, up to eight deep.  A missing `$sql`,
+`$meta` or key answers `500`, and the error log says which one it was.
+
+```nginx
+location = /cats {
+    set $meta '{"cond":"id = :i:arg_id"}';
+    postgres_pass database;
+    postgres_query ":select name from cats where :@:cond";
+    postgres_output value;
+}
+```
+
+What these forms bring in is SQL, not a value.  A partial is read like the
+rest of the query, so a `:name` in it is a bound parameter, but a `$name` in
+it is replaced by that variable's value as it stands, unescaped, and
+becomes part of the query text; whatever `$sql` holds is query text
+altogether.  So both have to come from a source trusted as much as the
+configuration itself, never from the request.  A value from the request
+belongs in a `:name` parameter, whether in the query or in a partial.
 
 ### postgres\_output
 

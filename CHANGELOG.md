@@ -6,6 +6,29 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **The two forms that build a prepared query out of variables killed the
+  worker.**  `:list` takes the query from `$sql`, and `:@:key` puts in the
+  value under `key` of a JSON object in `$meta`.  Neither looked at what
+  `ngx_http_get_variable()` handed back: a missing `$sql` was read through
+  whatever the unset value held, and a missing `$meta` or key returned NULL
+  into `strlen()`.  Signal 11 in each case.  The partial was also written
+  into a buffer as long as the partial as written, so a `$variable` in it
+  whose value was longer than its name wrote past the end, and a partial
+  that named itself recursed until the stack ran out.  ASan named all four.
+
+  Each now answers 500 with a line in the error log that names the
+  variable or the key, and nothing taken from the request.  The query is
+  built where the peer is set up, before any connection, because that is
+  the one place a 500 can still end the request cleanly.  A partial is
+  measured and written within the same bounds and put together once per
+  request, and partials nest eight deep at most.
+
+  The partials stay what they always were, SQL.  The module reads a
+  partial like the rest of the query, `:name` parameters included, so a
+  partial is a piece of query and not a value, and a `$variable` in it is
+  still put in as it stands.  The README now says that `$sql` and `$meta`
+  have to come from a source trusted as much as the configuration.
+
 - **Two prepared queries with the same hash were one statement.**  A
   connection remembered what it had prepared by `ngx_hash_key()` of the
   query and named the statement after that hash, and the hash is
@@ -59,9 +82,8 @@ Newest first.  Dates are release dates.
 
   The README also says what the tests found and this release does not
   change: `select *` under a statement on a pooled connection fails once
-  per connection after the table gains a column, and two forms that read
-  the query from `$sql` or a piece of it from `$meta` kill the worker when
-  that variable is missing.
+  per connection after the table gains a column.  The other findings of
+  that round are fixed above.
 
 ## 1.0.0 (2026-10-13)
 
