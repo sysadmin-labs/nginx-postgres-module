@@ -39,13 +39,6 @@
 #include <stdbool.h>
 
 
-/* How many distinct parameters one prepared query can carry.  This is the
- * size the arrays below always had; generate_prepared_query() does not
- * check it.
- */
-#define NGX_POSTGRES_MAX_PARAMS  30
-
-
 static ngx_int_t ngx_postgres_upstream_query_sent(ngx_http_request_t *r,
     ngx_connection_t *pgxc, ngx_postgres_upstream_peer_data_t *pgdt,
     int pgrc);
@@ -543,8 +536,89 @@ ngx_postgres_param_name(ngx_http_request_t *r, u_char *p, u_char *f)
 }
 
 
-/* Returns the length of the query, or -1 when a partial is missing; the
- * reason is in the log then.
+static void
+ngx_postgres_too_many_params(ngx_http_request_t *r)
+{
+    ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                  "postgres: more than %d parameters in one prepared query",
+                  NGX_POSTGRES_MAX_PARAMS);
+}
+
+
+/* Count the different parameter names a prepared query has, as the first
+ * pass of generate_prepared_query() would, for the check at configuration
+ * time.  What partials bring in is known only per request and not counted
+ * here; generate_prepared_query() checks that.  Stops counting one past
+ * the limit.
+ */
+ngx_uint_t
+ngx_postgres_count_params(u_char *data, size_t len)
+{
+    u_char      *p, *f, *end, *names[NGX_POSTGRES_MAX_PARAMS];
+    size_t       lens[NGX_POSTGRES_MAX_PARAMS];
+    ngx_uint_t   n, i;
+
+#define AT(q)  ((q) < end ? *(q) : '\0')
+
+    end = data + len;
+    n = 0;
+
+    for (p = data; p < end; p++) {
+        if (*p != ':') {
+            continue;
+        }
+
+        if (!((p + 1 < end && is_variable_character((char *) (p + 1)))
+              || AT(p + 1) == ':' || AT(p + 1) == '@'))
+        {
+            continue;
+        }
+
+        if (AT(p + 1) == ':') {
+            p++;
+            continue;
+        }
+
+        if (AT(p + 1) == '@' && AT(p + 2) == ':') {
+            p += 2;
+            continue;
+        }
+
+        if (AT(p + 2) == ':') {
+            p += 2;
+        }
+
+        for (f = p + 1; f < end && is_variable_character((char *) f); f++) {
+            /* void */
+        }
+
+        for (i = 0; i < n; i++) {
+            if (lens[i] == (size_t) (f - p)
+                && ngx_memcmp(names[i], p, f - p) == 0)
+            {
+                break;
+            }
+        }
+
+        if (i == n) {
+            if (n == NGX_POSTGRES_MAX_PARAMS) {
+                return n + 1;
+            }
+
+            names[n] = p;
+            lens[n] = f - p;
+            n++;
+        }
+    }
+
+#undef AT
+
+    return n;
+}
+
+
+/* Returns the length of the query, or -1 when a partial is missing or
+ * there are too many parameters; the reason is in the log then.
  */
 int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, int len, int *paramnum, Oid *types, char **values, char **names) {
     /* Nothing here may look past data + len.  A query with a variable in
@@ -598,6 +672,10 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                         }
                     }
                     if (i == *paramnum) {
+                        if (*paramnum == NGX_POSTGRES_MAX_PARAMS) {
+                            ngx_postgres_too_many_params(r);
+                            return -1;
+                        }
                         names[*paramnum] = ngx_postgres_param_name(r, p, f);
                         if (names[*paramnum] == NULL) {
                             return -1;
@@ -690,6 +768,10 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                         }
                     }
                     if (i == *paramnum) {
+                        if (*paramnum == NGX_POSTGRES_MAX_PARAMS) {
+                            ngx_postgres_too_many_params(r);
+                            return -1;
+                        }
 
                         ngx_str_t param_variable;
                         param_variable.data = p + 1;

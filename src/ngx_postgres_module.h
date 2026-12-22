@@ -43,6 +43,13 @@
 #define NGX_POSTGRES_MAX_STATEMENTS  256
 
 
+/* How many different parameter names one prepared query may have.  A query
+ * written into the configuration with more is refused there, one that gets
+ * more from a variable answers 500.
+ */
+#define NGX_POSTGRES_MAX_PARAMS  30
+
+
 /* One entry of that table: the query as it was prepared, and its hash to
  * look it up by.  The hash alone is not the statement, two queries can
  * share one.  The text lives in the pool of the connection it was prepared

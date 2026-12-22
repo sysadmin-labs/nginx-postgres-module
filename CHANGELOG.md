@@ -6,6 +6,15 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **A prepared query with more than 30 parameter names wrote past three
+  arrays.**  The names, types and values of a query's parameters go into
+  arrays of 30, and nothing counted: the thirty-first name was written
+  past the end of all three, the names on the stack.  ASan reports a
+  stack-buffer-overflow in `generate_prepared_query()` for a `$sql` with 31
+  names.  A query in the configuration with more than 30 is refused when
+  nginx starts now, and one that gets more through `$sql` or a partial
+  answers 500 with a line in the error log.
+
 - **The parser of a prepared query read past its end.**  It looked one and
   two bytes ahead for a colon, ran to the end of a name without looking
   where the query ended, and copied the tail with one byte more than it

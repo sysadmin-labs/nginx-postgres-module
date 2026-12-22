@@ -39,6 +39,7 @@
 void       ngx_postgres_process_events(ngx_http_request_t *);
 ngx_int_t  ngx_postgres_upstream_connect(ngx_http_request_t *,
                ngx_connection_t *, ngx_postgres_upstream_peer_data_t *);
+ngx_uint_t ngx_postgres_count_params(u_char *, size_t);
 ngx_int_t  ngx_postgres_upstream_build_prepared(ngx_http_request_t *,
                ngx_postgres_upstream_peer_data_t *);
 ngx_int_t  ngx_postgres_upstream_send_query(ngx_http_request_t *,

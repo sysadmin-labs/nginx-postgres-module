@@ -124,8 +124,9 @@ location = /cat {
   `integer` parameter refuses with a `500`.
 - The value goes to the server as nginx has it.  `$arg_` variables are not
   URL-decoded, so `?name=a%20b` binds `a%20b`.
-- No more than 30 different names in one query.  The module does not check
-  that limit.
+- No more than 30 different names in one query.  A query in the
+  configuration with more is refused when nginx starts; one that gets more
+  through `$sql` or a partial answers `500`.
 
 A connection prepares a statement the first time it sees the query and
 uses it from then on, for as long as the connection lives in the pool.  It

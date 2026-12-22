@@ -36,6 +36,7 @@
 #include "ngx_postgres_keepalive.h"
 #include "ngx_postgres_module.h"
 #include "ngx_postgres_output.h"
+#include "ngx_postgres_processor.h"
 #include "ngx_postgres_upstream.h"
 #include "ngx_postgres_util.h"
 #include "ngx_postgres_variable.h"
@@ -783,6 +784,18 @@ ngx_postgres_conf_query(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
                            "postgres: empty query in \"%V\" directive",
                            &cmd->name);
+
+        dd("returning NGX_CONF_ERROR");
+        return NGX_CONF_ERROR;
+    }
+
+    if (sql.data[0] == ':'
+        && ngx_postgres_count_params(sql.data + 1, sql.len - 1)
+           > NGX_POSTGRES_MAX_PARAMS)
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "postgres: more than %d parameters in \"%V\""
+                           " directive", NGX_POSTGRES_MAX_PARAMS, &cmd->name);
 
         dd("returning NGX_CONF_ERROR");
         return NGX_CONF_ERROR;

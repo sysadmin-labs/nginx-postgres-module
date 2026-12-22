@@ -492,3 +492,69 @@ tom
 GET /t?not=x&id=1
 --- response_body chop
 bob
+
+
+
+=== TEST 21: thirty parameters, the most one query may have
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config eval
+"
+    location = /t {
+        postgres_pass pg;
+        postgres_query \":select num_nonnulls("
+    . join(", ", map { ":arg_p$_" } 1 .. 30) . ")\";
+        postgres_output value;
+    }
+"
+--- request eval
+"GET /t?" . join("&", map { "p$_=x" } 1 .. 30)
+--- response_body chop
+30
+
+
+
+=== TEST 22: thirty-one in the configuration are refused at startup
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config eval
+"
+    location = /t {
+        postgres_pass pg;
+        postgres_query \":select num_nonnulls("
+    . join(", ", map { ":arg_p$_" } 1 .. 31) . ")\";
+        postgres_output value;
+    }
+"
+--- must_die
+--- error_log
+more than 30 parameters in "postgres_query"
+
+
+
+=== TEST 23: thirty-one that only $sql brings are refused per request
+The arrays the parameters go into hold thirty, and nothing checked it: the
+thirty-first name was written past the end of all three.
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config eval
+"
+    location = /t {
+        set \$sql \"select num_nonnulls("
+    . join(", ", map { ":arg_p$_" } 1 .. 31) . ")\";
+        postgres_pass pg;
+        postgres_query \":list\";
+        postgres_output value;
+    }
+"
+--- request eval
+"GET /t?" . join("&", map { "p$_=x" } 1 .. 31)
+--- error_code: 500
+--- error_log
+postgres: more than 30 parameters in one prepared query
