@@ -6,6 +6,27 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **A statement prepared for the first time stopped the whole worker.**  The
+  README said the module never waits on the database, and everywhere else
+  that held.  But a query sent down the prepared path, one that starts with
+  a colon, was prepared with `PQprepare()`, which waits for the server's
+  answer: the first time a connection saw such a query, the worker stood
+  still until the server had parsed it, and every other request on that
+  worker waited with it, a plain `return 200` included.
+  `postgres_result_timeout` could not fire meanwhile either, and a client
+  that went away went unnoticed.
+
+  `ci/prepare.sh` measures it.  It runs one worker, holds the prepare up
+  behind a table lock and asks an independent location meanwhile: before,
+  that location got no answer within five seconds, for as long as the lock
+  was held; now it answers in under a millisecond.  The prepare is sent
+  with `PQsendPrepare()` and its answer read in the event loop like any
+  other result.  The timeout, a client that goes away and a server that
+  ends the connection are handled during the prepare as during a query,
+  and the statement is remembered on the connection only once the server
+  has said it is there.  The result timeout is now one wait for the whole
+  request, prepare included, rather than starting again for the query.
+
 - CI: the Test::Nginx cache is now keyed by the Perl build, not just by
   the runner OS.  When the hosted image moved to Ubuntu 26.04 the cached
   `~/perl5` tree was restored against a new interpreter and every test

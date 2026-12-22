@@ -39,10 +39,23 @@
 typedef enum {
     state_db_connect,
     state_db_send_query,
+    state_db_get_prepare,
     state_db_get_result,
     state_db_get_ack,
     state_db_idle
 } ngx_postgres_state_t;
+
+typedef struct {
+    char                              *query;
+    char                              *name;
+    Oid                               *types;
+    const char                       **values;
+    int                                nparams;
+    ngx_uint_t                         hash;
+    ngx_uint_t                         slot;
+    unsigned                           ok:1;
+    unsigned                           failed:1;
+} ngx_postgres_prepare_t;
 
 typedef struct {
     ngx_postgres_upstream_srv_conf_t  *srv_conf;
@@ -56,6 +69,9 @@ typedef struct {
     struct sockaddr                    sockaddr;
     unsigned                           failed;
     ngx_uint_t                        statements[NGX_POSTGRES_MAX_STATEMENTS];
+    /* a statement on its way to the server, between PQsendPrepare() and
+     * the result that says whether it is there */
+    ngx_postgres_prepare_t             prepare;
 } ngx_postgres_upstream_peer_data_t;
 
 

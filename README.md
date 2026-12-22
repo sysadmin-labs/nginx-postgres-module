@@ -30,10 +30,11 @@ Talk to PostgreSQL from nginx, without anything in between.  A location
 holds a query, the answer comes back as text or JSON, and what the database
 did -- rows or no rows, a change or no change -- becomes the status code.
 
-The connection is non-blocking all the way through: the module drives libpq
-asynchronously inside nginx's event loop, so a worker handling a slow query
-goes on serving everything else.  Connections are kept in a pool per worker
-rather than opened per request.
+The module does not wait on the database.  Connecting, preparing a
+statement, sending a query and reading its result all go through libpq's
+asynchronous calls inside nginx's event loop, so a worker with a slow query
+in flight, or a slow first prepare, goes on serving everything else.
+Connections are kept in a pool per worker rather than opened per request.
 
 ## Directives
 
@@ -186,8 +187,10 @@ location = /cats {
 
 **context:** http, server, location
 
-How long to wait for the result of a query.  A query that takes longer ends
-the request; it does not end the query, which goes on running in the
+How long to wait for the result of a query.  When a statement is prepared
+first, the prepare is part of that wait: one timeout for the request, not a
+fresh one for each round trip.  A query that takes longer ends the request
+with a `504`; it does not end the query, which goes on running in the
 database.
 
 ## Variables
@@ -230,6 +233,7 @@ ci/build.sh 1.30.5 /tmp/nginx-postgres
 ci/postgres.sh
 TEST_NGINX_BINARY=/tmp/nginx-postgres/sbin/nginx prove -r t/
 ci/pool.sh /tmp/nginx-postgres/sbin/nginx
+ci/prepare.sh /tmp/nginx-postgres/sbin/nginx
 ```
 
 `ci/postgres.sh` starts a cluster of its own in `ci-work/`, with the rows
@@ -243,6 +247,14 @@ pressure in `t/`: a module that opened a connection per request and never
 gave one back would pass every block there.  That script sends forty
 requests at once through a pool of two and then asks `pg_stat_activity` how
 many connections are left.
+
+`ci/prepare.sh` is the other one.  A worker that stopped for the length of a
+query would answer every block in `t/` all the same, only later.  The script
+runs one worker, holds a lock on a table of its own so that the database
+parks a query there, and asks a location that has nothing to do with the
+database while that query waits: as a plain query, as a statement prepared
+for the first time, and with the timeout running out, the client going away
+or the server ending the connection in the middle of that prepare.
 
 ## License
 

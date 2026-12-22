@@ -74,6 +74,11 @@ jobs:
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" \
             prove -r t/ 2>&1 | tee sanitizer.log
 
+      - name: Hold a prepare up in the database, under the sanitizers
+        # the reports land in sanlog/ through log_path, where the findings
+        # step below reads them
+        run: ci/prepare.sh "$HOME/nginx/sbin/nginx"
+
       - name: What nginx said, if something failed
         if: failure()
         run: |

@@ -43,6 +43,15 @@ jobs:
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" \
             prove -r t/ 2>&1 | tee valgrind.log
 
+      - name: Hold a prepare up in the database, under valgrind
+        # The script runs nginx under valgrind itself and fails on the same
+        # findings as the step below.  The deadline is wider because
+        # valgrind is slow, not because the check is: for as long as the
+        # lock is held a worker that waits on libpq cannot answer at all.
+        run: |
+          PREPARE_VALGRIND=1 PREPARE_DEADLINE=20 \
+            ci/prepare.sh "$HOME/nginx/sbin/nginx"
+
       - name: What nginx said, if something failed
         if: failure()
         run: |

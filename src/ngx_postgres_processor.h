@@ -41,6 +41,8 @@ ngx_int_t  ngx_postgres_upstream_connect(ngx_http_request_t *,
                ngx_connection_t *, ngx_postgres_upstream_peer_data_t *);
 ngx_int_t  ngx_postgres_upstream_send_query(ngx_http_request_t *,
                ngx_connection_t *, ngx_postgres_upstream_peer_data_t *);
+ngx_int_t  ngx_postgres_upstream_get_prepare(ngx_http_request_t *,
+               ngx_connection_t *, ngx_postgres_upstream_peer_data_t *);
 ngx_int_t  ngx_postgres_upstream_get_result(ngx_http_request_t *,
                ngx_connection_t *, ngx_postgres_upstream_peer_data_t *);
 ngx_int_t  ngx_postgres_process_response(ngx_http_request_t *, PGresult *);

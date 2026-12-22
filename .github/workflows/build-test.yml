@@ -63,6 +63,12 @@ jobs:
           TEST_NGINX_NO_SHUFFLE=1 \
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
 
+      - name: One worker goes on answering while a prepare waits
+        # t/ asks one question at a time and cannot see a worker that stops
+        # for the length of a query.  This holds a query up in the database
+        # and asks another location meanwhile; see ci/prepare.sh.
+        run: ci/prepare.sh "$HOME/nginx/sbin/nginx"
+
       - name: What nginx said, if something failed
         if: failure()
         run: |
@@ -111,6 +117,11 @@ jobs:
           TEST_NGINX_LOAD_MODULES="$mods" \
             TEST_NGINX_NO_SHUFFLE=1 \
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
+
+      - name: One worker goes on answering while a prepare waits, loaded
+        run: |
+          PREPARE_LOAD_MODULE="$HOME/nginx/modules/ngx_postgres_module.so" \
+            ci/prepare.sh "$HOME/nginx/sbin/nginx"
 
       - name: What nginx said, if something failed
         if: failure()

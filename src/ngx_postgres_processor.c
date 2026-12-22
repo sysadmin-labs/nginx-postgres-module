@@ -38,6 +38,19 @@
 
 #include <stdbool.h>
 
+
+/* How many distinct parameters one prepared query can carry.  This is the
+ * size the arrays below always had; generate_prepared_query() does not
+ * check it.
+ */
+#define NGX_POSTGRES_MAX_PARAMS  30
+
+
+static ngx_int_t ngx_postgres_upstream_query_sent(ngx_http_request_t *r,
+    ngx_connection_t *pgxc, ngx_postgres_upstream_peer_data_t *pgdt,
+    int pgrc);
+
+
 void
 ngx_postgres_process_events(ngx_http_request_t *r)
 {
@@ -73,6 +86,11 @@ ngx_postgres_process_events(ngx_http_request_t *r)
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, pgxc->log, 0,
                    "state_db_send_query");
         rc = ngx_postgres_upstream_send_query(r, pgxc, pgdt);
+        break;
+    case state_db_get_prepare:
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, pgxc->log, 0,
+                   "state_db_get_prepare");
+        rc = ngx_postgres_upstream_get_prepare(r, pgxc, pgdt);
         break;
     case state_db_get_result:
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, pgxc->log, 0,
@@ -529,12 +547,23 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
     u_char *p = pgdt->query.data;
     // run query substitution
     if (*p == ':') {
-        // prepare param arrays
-        Oid *types[30];
-        Oid *Types = (Oid *) types;
+        /* The types and values have to outlive this call.  A statement
+         * that is not prepared yet goes out as a Prepare message first, and
+         * the query that uses them is sent only once the server has
+         * answered that, from ngx_postgres_upstream_get_prepare().  So
+         * they come from the request pool and not from this stack frame.
+         */
+        Oid         *Types;
+        const char **Values;
+        const char  *Names[NGX_POSTGRES_MAX_PARAMS];
 
-        const char *Values[30];
-        const char *Names[30];
+        Types = ngx_palloc(r->pool, NGX_POSTGRES_MAX_PARAMS * sizeof(Oid));
+        Values = ngx_palloc(r->pool,
+                            NGX_POSTGRES_MAX_PARAMS * sizeof(const char *));
+        if (Types == NULL || Values == NULL) {
+            dd("returning NGX_ERROR");
+            return NGX_ERROR;
+        }
 
         // when query is :index, set $action to and read $sql
         u_char *start = pgdt->query.data + 1;
@@ -564,11 +593,14 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
         int prepared_query_size = generate_prepared_query(r, NULL, start, len, &paramnum, NULL, NULL, (char **) &Names);
         //fprintf(stdout, "prepared query size: %d \n", prepared_query_size);
         query = ngx_pnalloc(r->pool, prepared_query_size + 1);
-
+        if (query == NULL) {
+            dd("returning NGX_ERROR");
+            return NGX_ERROR;
+        }
 
         // generate prepared query
         paramnum = 0;
-        generate_prepared_query(r, (char *) query, start, len, &paramnum, Types, (char **) &Values, (char **) &Names);
+        generate_prepared_query(r, (char *) query, start, len, &paramnum, Types, (char **) Values, (char **) &Names);
         //fprintf(stdout, "prepared query: [%d] %s \n", paramnum, query);
 
         //for (int i = 0; i < paramnum; i++)
@@ -590,11 +622,16 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
          * the last element, on top of whatever the structure keeps there.
          * A connection that saw that many distinct queries was enough.
          *
-         * And PQprepare hands back a result that has to be freed.  It never
-         * was, so every statement prepared leaked it; and because the
-         * result was not looked at either, a failed PQprepare still had its
-         * hash written into the table, after which every later request on
-         * that connection asked for a statement the server does not have.
+         * And a failed prepare still had its hash written into the table,
+         * after which every later request on that connection asked for a
+         * statement the server does not have.
+         *
+         * The prepare itself used to be PQprepare(), which waits for the
+         * server's answer and stopped the whole worker for as long as the
+         * server took over it.  It is PQsendPrepare() now, the answer is
+         * read by ngx_postgres_upstream_get_prepare() as it arrives, and
+         * the hash goes into the table only once that answer says the
+         * statement is there.
          */
         ngx_uint_t  prepared_hash = ngx_hash_key(query, ngx_strlen(query));
         ngx_uint_t  n, matched = 0;
@@ -620,9 +657,7 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
                                      (const char **) Values, NULL, NULL, 0);
 
         } else {
-            char      *prepared_name;
-            PGresult  *pres;
-            ngx_uint_t ready = matched;
+            char  *prepared_name;
 
             prepared_name = ngx_pnalloc(r->pool,
                                         sizeof("ngxp") + NGX_INT_T_LEN);
@@ -633,37 +668,51 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
 
             ngx_sprintf((u_char *) prepared_name, "ngxp%ui%Z", prepared_hash);
 
-            if (!matched) {
-                pres = PQprepare(pgdt->pgconn, prepared_name, (char *) query,
-                                 paramnum, Types);
-
-                if (pres != NULL && PQresultStatus(pres) == PGRES_COMMAND_OK) {
-                    pgdt->statements[n] = prepared_hash;
-                    ready = 1;
-
-                } else {
-                    ngx_log_error(NGX_LOG_ERR, pgxc->log, 0,
-                                  "postgres: failed to prepare statement: %s",
-                                  PQerrorMessage(pgdt->pgconn));
-                }
-
-                PQclear(pres);
-            }
-
-            if (ready) {
+            if (matched) {
                 pgrc = PQsendQueryPrepared(pgdt->pgconn, prepared_name,
                                            paramnum, (const char **) Values,
                                            NULL, NULL, 0);
                 dd("Sent query prepared");
 
             } else {
-                /* Nothing was remembered, so the next request tries again
-                 * and this one goes out with its parameters.
+                /* Prepare first, and do not wait for it here: the answer
+                 * comes back through the event loop like any other.
+                 * Whatever the query needs afterwards is kept with the
+                 * connection until then.
                  */
-                pgrc = PQsendQueryParams(pgdt->pgconn, (const char *) query,
-                                         paramnum, Types,
-                                         (const char **) Values,
-                                         NULL, NULL, 0);
+                if (!PQsendPrepare(pgdt->pgconn, prepared_name,
+                                   (const char *) query, paramnum, Types))
+                {
+                    ngx_log_error(NGX_LOG_ERR, pgxc->log, 0,
+                                  "postgres: sending prepare failed: %s",
+                                  PQerrorMessage(pgdt->pgconn));
+
+                    dd("returning NGX_ERROR");
+                    return NGX_ERROR;
+                }
+
+                pgdt->prepare.query = (char *) query;
+                pgdt->prepare.name = prepared_name;
+                pgdt->prepare.types = Types;
+                pgdt->prepare.values = Values;
+                pgdt->prepare.nparams = paramnum;
+                pgdt->prepare.hash = prepared_hash;
+                pgdt->prepare.slot = n;
+                pgdt->prepare.ok = 0;
+                pgdt->prepare.failed = 0;
+
+                /* the result timeout covers the prepare as well */
+                ngx_add_timer(pgxc->read, r->upstream->conf->read_timeout);
+
+                ngx_log_debug1(NGX_LOG_DEBUG_HTTP, pgxc->log, 0,
+                               "postgres: preparing statement \"%s\"",
+                               prepared_name);
+
+                pgxc->log->action = "preparing statement on PostgreSQL database";
+                pgdt->state = state_db_get_prepare;
+
+                dd("returning NGX_DONE");
+                return NGX_DONE;
             }
         }
     } else {
@@ -691,6 +740,111 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
         }
     }
 
+    dd("returning");
+    return ngx_postgres_upstream_query_sent(r, pgxc, pgdt, pgrc);
+}
+
+ngx_int_t
+ngx_postgres_upstream_get_prepare(ngx_http_request_t *r, ngx_connection_t *pgxc,
+    ngx_postgres_upstream_peer_data_t *pgdt)
+{
+    ngx_postgres_prepare_t  *pp;
+    PGresult                *res;
+    int                      pgrc;
+
+    dd("entering");
+
+    pp = &pgdt->prepare;
+
+    /* remove connection timeout from re-used keepalive connection */
+    if (pgxc->write->timer_set) {
+        ngx_del_timer(pgxc->write);
+    }
+
+    if (!PQconsumeInput(pgdt->pgconn)) {
+        ngx_log_error(NGX_LOG_ERR, pgxc->log, 0,
+                      "postgres: failed to consume input: %s",
+                      PQerrorMessage(pgdt->pgconn));
+
+        dd("returning NGX_ERROR");
+        return NGX_ERROR;
+    }
+
+    /* Every result up to the NULL that ends them, and each one only after
+     * PQisBusy() has said it is complete: PQgetResult() on a result that
+     * has not arrived yet waits for it, which is exactly the wait this
+     * state is here to avoid.  What was seen is kept in pp, because the
+     * results can arrive in more than one event.
+     */
+    for ( ;; ) {
+        if (PQisBusy(pgdt->pgconn)) {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, pgxc->log, 0,
+                           "postgres: busy while preparing statement");
+
+            dd("returning NGX_AGAIN");
+            return NGX_AGAIN;
+        }
+
+        res = PQgetResult(pgdt->pgconn);
+        if (res == NULL) {
+            break;
+        }
+
+        if (PQresultStatus(res) == PGRES_COMMAND_OK) {
+            pp->ok = 1;
+
+        } else {
+            ngx_log_error(NGX_LOG_ERR, pgxc->log, 0,
+                          "postgres: failed to prepare statement: %s",
+                          PQresultErrorMessage(res));
+            pp->failed = 1;
+        }
+
+        PQclear(res);
+    }
+
+    if (PQstatus(pgdt->pgconn) == CONNECTION_BAD) {
+        ngx_log_error(NGX_LOG_ERR, pgxc->log, 0,
+                      "postgres: connection lost while preparing statement:"
+                      " %s", PQerrorMessage(pgdt->pgconn));
+
+        dd("returning NGX_ERROR");
+        return NGX_ERROR;
+    }
+
+    pgxc->log->action = "sending query to PostgreSQL database";
+
+    if (pp->ok && !pp->failed) {
+        /* the server has it, so this connection remembers it */
+        pgdt->statements[pp->slot] = pp->hash;
+
+        pgrc = PQsendQueryPrepared(pgdt->pgconn, pp->name, pp->nparams,
+                                   pp->values, NULL, NULL, 0);
+        dd("Sent query prepared");
+
+    } else {
+        if (!pp->failed) {
+            ngx_log_error(NGX_LOG_ERR, pgxc->log, 0,
+                          "postgres: no answer to preparing statement");
+        }
+
+        /* Nothing was remembered, so the next request tries again and this
+         * one goes out with its parameters.
+         */
+        pgrc = PQsendQueryParams(pgdt->pgconn, pp->query, pp->nparams,
+                                 pp->types, pp->values, NULL, NULL, 0);
+    }
+
+    dd("returning");
+    return ngx_postgres_upstream_query_sent(r, pgxc, pgdt, pgrc);
+}
+
+static ngx_int_t
+ngx_postgres_upstream_query_sent(ngx_http_request_t *r, ngx_connection_t *pgxc,
+    ngx_postgres_upstream_peer_data_t *pgdt, int pgrc)
+{
+    dd("entering");
+
     if (pgrc == 0) {
         dd("sending query failed");
         ngx_log_error(NGX_LOG_ERR, pgxc->log, 0,
@@ -701,8 +855,13 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
         return NGX_ERROR;
     }
 
-    /* set result timeout */
-    ngx_add_timer(pgxc->read, r->upstream->conf->read_timeout);
+    /* Set the result timeout, unless a prepare before this query has set
+     * it already: postgres_result_timeout is one wait for the request, not
+     * a fresh one for each round trip.
+     */
+    if (!pgxc->read->timer_set) {
+        ngx_add_timer(pgxc->read, r->upstream->conf->read_timeout);
+    }
 
     dd("query sent successfully");
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, pgxc->log, 0,
