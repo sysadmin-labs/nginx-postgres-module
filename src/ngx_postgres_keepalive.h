@@ -41,7 +41,9 @@ typedef struct {
     ngx_postgres_upstream_srv_conf_t  *srv_conf;
     ngx_connection_t                  *connection;
     PGconn                            *pgconn;
-    /* as in ngx_postgres_upstream_peer_data_t */
+    /* the server line the connection was opened for, and logged in as;
+     * as in ngx_postgres_upstream_peer_data_t */
+    ngx_postgres_upstream_peer_t      *peer;
     struct sockaddr_storage            sockaddr;
     socklen_t                          socklen;
     ngx_str_t                          name;

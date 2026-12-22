@@ -101,6 +101,7 @@ ngx_postgres_keepalive_get_peer_single(ngx_peer_connection_t *pc,
         pgp->name.len = item->name.len;
 
         pgp->sockaddr = item->sockaddr;
+        pgp->peer = item->peer;
 
         pgp->pgconn = item->pgconn;
 
@@ -148,9 +149,10 @@ ngx_postgres_keepalive_get_peer_multi(ngx_peer_connection_t *pc,
         item = ngx_queue_data(q, ngx_postgres_keepalive_cache_t, queue);
         c = item->connection;
 
-        if (ngx_memn2cmp((u_char *) &item->sockaddr, (u_char *) pc->sockaddr,
-                item->socklen, pc->socklen) == 0)
-        {
+        /* The server line, not the address: two lines can name the same
+         * server with another database or user, and a connection logged in
+         * for one of them must not be handed to the other. */
+        if (item->peer == pgp->peer) {
             ngx_queue_remove(q);
             ngx_queue_insert_head(&pgscf->free, q);
 
@@ -275,6 +277,7 @@ ngx_postgres_keepalive_free_peer(ngx_peer_connection_t *pc,
         ngx_memcpy(&item->sockaddr, pc->sockaddr, item->socklen);
 
         item->pgconn = pgp->pgconn;
+        item->peer = pgp->peer;
 
         item->name.data = pgp->name.data;
         item->name.len = pgp->name.len;

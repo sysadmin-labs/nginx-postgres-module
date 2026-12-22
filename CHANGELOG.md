@@ -6,6 +6,20 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **Security: `mode=multi` could run a request as another server line's
+  user.**  The pool looked a connection up by the server's address alone.
+  Two `postgres_server` lines on the same server with another `dbname=` or
+  `user=` shared their connections, so a request for one line could run
+  logged in as the other line's role, on the other line's database, with
+  its rights.  `ci/reuse.sh` sends six requests round robin through two
+  such lines, as two roles on two databases: the three for the second line
+  ran as the first line's role.  A pooled connection now remembers the
+  line it was opened for, and `mode=multi` hands it only to a request for
+  that line; each line keeps reusing its own connection.  The README said
+  `mode=multi` matched by database and user, which it did not, and it now
+  says what `mode=single` does: it hands out any pooled connection and is
+  meant for an upstream whose lines all log in alike.
+
 - **Two empty strings went to `memcpy()` as NULL.**  An option that
   `postgres_server` was not given, the password above all, has no data
   at all, and building the connection string with `%V` handed that NULL

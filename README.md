@@ -64,9 +64,12 @@ How many connections a worker keeps open, and what happens when they are
 all busy: `ignore` lets the request have a connection of its own and closes
 it afterwards, `reject` answers `503`.
 
-`mode=single` matches a pooled connection by server only, `mode=multi` also
-by database and user -- which is what a configuration with several
-`dbname=` or `user=` values in one upstream needs.
+`mode=multi` hands a pooled connection only to a request for the
+`postgres_server` line it was opened for, so it is logged in to that line's
+database as that line's user.  An upstream whose lines differ in `dbname=`,
+`user=` or `password=`, even when they all name the same server, needs it.
+`mode=single` hands out whichever connection is in the pool, whatever line
+it was opened for; it is for an upstream whose lines all log in alike.
 
 A pooled connection whose server has gone away is noticed only when the
 next request is sent on it, and that request answers `500`; the module

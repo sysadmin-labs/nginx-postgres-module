@@ -73,6 +73,9 @@ typedef struct {
     ngx_postgres_state_t               state;
     ngx_str_t                          query;
     ngx_str_t                          name;
+    /* the server line this request goes to, with its database, user and
+     * password; mode=multi hands out a pooled connection only for it */
+    ngx_postgres_upstream_peer_t      *peer;
     /* room for any address, a Unix socket's included, which is longer
      * than a struct sockaddr */
     struct sockaddr_storage            sockaddr;

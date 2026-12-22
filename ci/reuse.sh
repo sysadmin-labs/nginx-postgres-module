@@ -42,6 +42,14 @@
 # Both keepalive modes are tried, each with a pool of its own: each has
 # its own way out of the pool.
 #
+# Last, mode=multi with two server lines on the same socket, logged in as
+# two roles on two databases.  The pool used to look a connection up by the
+# server's address alone, so a request for one line could be handed the
+# connection the other one had opened, with the other role's rights.  The
+# requests alternate between the two lines, round robin, and each has to
+# run as its own role, on its own database, and on the backend that line
+# had before.
+#
 # usage: ci/reuse.sh <nginx binary>
 #
 # Needs the database ci/postgres.sh sets up, with its socket where that
@@ -145,6 +153,15 @@ for mode in single multi; do
 "
 done
 
+locations="$locations
+        location = /roles/who {
+            postgres_pass roles;
+            postgres_query \"select current_user || ' ' || current_database()
+                            || ' ' || pg_backend_pid()\";
+            postgres_output value;
+        }
+"
+
 cat > "$WORK/conf/nginx.conf" <<EOF
 $ngx_load
 $ngx_user
@@ -173,6 +190,12 @@ http {
         postgres_keepalive max=1 mode=multi;
     }
 
+    upstream roles {
+        postgres_server unix:$SOCKDIR port=$PGPORT dbname=$DB user=ci_reuse_a;
+        postgres_server unix:$SOCKDIR port=$PGPORT dbname=postgres user=ci_reuse_b;
+        postgres_keepalive max=2 mode=multi;
+    }
+
     server {
         listen 127.0.0.1:$PORT;
 
@@ -184,6 +207,13 @@ $locations
     }
 }
 EOF
+
+# The two roles of the last case; the cluster ci/postgres.sh sets up trusts
+# every local login.
+sql "drop role if exists ci_reuse_a" > /dev/null
+sql "drop role if exists ci_reuse_b" > /dev/null
+sql "create role ci_reuse_a login" > /dev/null
+sql "create role ci_reuse_b login" > /dev/null
 
 "$NGINX" -t -c "$WORK/conf/nginx.conf" -p "$WORK" > "$WORK/out/t.log" 2>&1 ||
 	{ cat "$WORK/out/t.log"; exit 1; }
@@ -207,6 +237,8 @@ cleanup() {
 		kill -QUIT "$(cat "$WORK/logs/nginx.pid")" 2>/dev/null || true
 	fi
 	wait "$ngx_pid" 2>/dev/null || true
+	sql "drop role if exists ci_reuse_a" > /dev/null 2>&1 || true
+	sql "drop role if exists ci_reuse_b" > /dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
@@ -346,6 +378,41 @@ else
 fi
 
 done
+
+echo "--- mode=multi: two server lines on one socket, two roles ---"
+
+# Round robin over the two lines, starting with the first: requests 1, 3
+# and 5 are for ci_reuse_a on $DB, 2, 4 and 6 for ci_reuse_b on postgres.
+first_a=
+first_b=
+for n in 1 2 3 4 5 6; do
+	get "roles-$n" /roles/who
+	who_user='' who_db='' who_pid=''
+	# the body has no newline at its end, so read reports a failure
+	read -r who_user who_db who_pid < "$WORK/out/roles-$n.body" || true
+	if [ $((n % 2)) = 1 ]; then
+		want="ci_reuse_a $DB"
+	else
+		want="ci_reuse_b postgres"
+	fi
+	if [ "$(code "roles-$n")" != 200 ] || [ "$who_user $who_db" != "$want" ]; then
+		note "request $n, for $want, ran as \"$who_user $who_db\" ($(code "roles-$n"))"
+		continue
+	fi
+	if [ $((n % 2)) = 1 ]; then
+		: "${first_a:=$who_pid}"
+		[ "$who_pid" = "$first_a" ] ||
+			note "request $n ran on backend $who_pid, the first line had $first_a"
+	else
+		: "${first_b:=$who_pid}"
+		[ "$who_pid" = "$first_b" ] ||
+			note "request $n ran on backend $who_pid, the second line had $first_b"
+	fi
+done
+if [ -n "$first_a" ] && [ -n "$first_b" ] && [ "$first_a" != "$first_b" ]; then
+	echo "  six requests, each as its own role on its own database," \
+		"on backends $first_a and $first_b"
+fi
 
 echo "--- nothing in the error log that should not be there ---"
 if grep -E '\[alert\]|\[emerg\]|exited on signal|AddressSanitizer' \
