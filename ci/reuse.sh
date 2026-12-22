@@ -1,7 +1,16 @@
 #!/bin/sh
 #
-# Take a pooled connection whose server has gone away and see that the
-# worker survives the next request on it.
+# Use the keepalive pool over the server's Unix socket: find a pooled
+# connection again, keep its prepared statements, and survive one whose
+# server has gone away.
+#
+# The pool used to keep the server's address in a struct sockaddr, sixteen
+# bytes, and a Unix socket's address is longer.  Putting a connection back
+# wrote all of it, over the rest of the pool's entry and into the table of
+# the statements prepared on that connection; mode=multi, which looks the
+# connection up by that address, then never found it again.  So first, in
+# both modes: the second request has to run on the backend of the first,
+# and a prepared query sent twice has to find its statement.
 #
 # A connection taken from the pool used to be given its query from inside
 # the peer's get(), which nginx calls while it is still in the middle of
@@ -30,10 +39,8 @@
 # That request may fail; a connection can die in the pool.  The worker may
 # not, and the request after it has to be answered on a new connection.
 #
-# The pool runs with mode=single.  mode=multi takes a connection from the
-# pool the same way, but finds it by the server's address, and over a Unix
-# socket it does not find it again: it would open a fresh connection every
-# time and never reach the case.
+# Both keepalive modes are tried, each with a pool of its own: each has
+# its own way out of the pool.
 #
 # usage: ci/reuse.sh <nginx binary>
 #
@@ -115,6 +122,29 @@ if [ -n "${REUSE_LOAD_MODULE:-}" ]; then
 	ngx_load="load_module $REUSE_LOAD_MODULE;"
 fi
 
+locations=
+for mode in single multi; do
+	locations="$locations
+        location = /$mode/pid {
+            postgres_pass $mode;
+            postgres_query \"select pg_backend_pid()\";
+            postgres_output value;
+        }
+
+        location = /$mode/prepared {
+            postgres_pass $mode;
+            postgres_query \":select pg_backend_pid() where 1 = :i:arg_n\";
+            postgres_output value;
+        }
+
+        location = /$mode/statements {
+            postgres_pass $mode;
+            postgres_query \"select count(*) from pg_prepared_statements\";
+            postgres_output value;
+        }
+"
+done
+
 cat > "$WORK/conf/nginx.conf" <<EOF
 $ngx_load
 $ngx_user
@@ -133,9 +163,14 @@ http {
     scgi_temp_path $WORK/tmp/sc;
     default_type text/plain;
 
-    upstream pg {
+    upstream single {
         postgres_server unix:$SOCKDIR port=$PGPORT dbname=$DB user=postgres;
         postgres_keepalive max=1 mode=single;
+    }
+
+    upstream multi {
+        postgres_server unix:$SOCKDIR port=$PGPORT dbname=$DB user=postgres;
+        postgres_keepalive max=1 mode=multi;
     }
 
     server {
@@ -145,11 +180,7 @@ http {
             return 200 'alive';
         }
 
-        location = /pid {
-            postgres_pass pg;
-            postgres_query "select pg_backend_pid()";
-            postgres_output value;
-        }
+$locations
     }
 }
 EOF
@@ -222,27 +253,57 @@ gone() {
 	! ps -p "$1" > /dev/null 2>&1
 }
 
+# said_fatal <n>: the FATAL is in the log n times, once per case so far
 said_fatal() {
-	grep -q 'terminating connection due to administrator command' \
-		"$WORK/logs/error.log" "$WORK/out/nginx.out" 2>/dev/null
+	[ "$(cat "$WORK/logs/error.log" "$WORK/out/nginx.out" 2>/dev/null |
+		grep -c 'terminating connection due to administrator command')" -ge "$1" ]
 }
 
-# ---------------------------------------------------------------- the case
+# ---------------------------------------------------------------- the cases
 
-echo "--- the server goes away under a pooled connection ---"
+cases=0
+for mode in single multi; do
 
-get first /pid
-backend=$(body first)
+cases=$((cases + 1))
+
+echo "--- mode=$mode: the pool finds its connection again ---"
+
+# The prepared query comes first, on a connection the pool has not had
+# yet: what used to spill over the pool's entry did its damage when the
+# connection went back for the first time, and only then.
+get "$mode-prep1" "/$mode/prepared?n=1"
+get "$mode-prep2" "/$mode/prepared?n=1"
+get "$mode-count" "/$mode/statements"
+backend=$(body "$mode-prep1")
 case $backend in
 '' | *[!0-9]*)
-	note "the first request answered $(code first) \"$backend\", not a backend pid"
-	exit 1
+	note "the first request answered $(code "$mode-prep1") \"$backend\", not a backend pid"
+	continue
 	;;
 esac
-echo "  the pooled connection is backend $backend"
+if [ "$(body "$mode-prep2")" = "$backend" ] &&
+	[ "$(body "$mode-count")" = 1 ]
+then
+	echo "  a prepared query ran twice on backend $backend, one statement there"
+else
+	note "prepared twice: on backend $backend and \"$(body "$mode-prep2")\"," \
+		"\"$(body "$mode-count")\" statements on the last one"
+fi
+if grep -E 'already exists|does not exist' "$WORK/logs/error.log"; then
+	note "the pool lost track of the statements on the connection"
+fi
+
+get "$mode-pid" "/$mode/pid"
+if [ "$(body "$mode-pid")" = "$backend" ]; then
+	echo "  and a plain query after them ran on it as well"
+else
+	note "the plain query ran on backend \"$(body "$mode-pid")\", not $backend"
+fi
+
+echo "--- mode=$mode: the server goes away under a pooled connection ---"
 
 w=$(worker)
-[ -n "$w" ] || { note "no worker to stop"; exit 1; }
+[ -n "$w" ] || { note "no worker to stop"; continue; }
 
 kill -STOP "$w"
 stopped=$w
@@ -256,16 +317,16 @@ stopped=
 
 # The idle handler hands the FATAL to libpq, whose notice processor writes
 # it to stderr, which nginx has put into its error log.
-wait_for 100 said_fatal ||
+wait_for 100 said_fatal "$cases" ||
 	echo "  (the idle handler did not log the FATAL; going on all the same)"
 
-get dead /pid
-case $(code dead) in
+get "$mode-dead" "/$mode/pid"
+case $(code "$mode-dead") in
 200 | 500 | 502)
-	echo "  the request on the dead connection answered $(code dead)"
+	echo "  the request on the dead connection answered $(code "$mode-dead")"
 	;;
 *)
-	note "the request on the dead connection got \"$(code dead)\""
+	note "the request on the dead connection got \"$(code "$mode-dead")\""
 	;;
 esac
 
@@ -275,14 +336,16 @@ else
 	note "worker $w is gone after the request on the dead connection"
 fi
 
-get next /pid
-if [ "$(code next)" = 200 ] && [ -n "$(body next)" ] &&
-	[ "$(body next)" != "$backend" ]
+get "$mode-next" "/$mode/pid"
+if [ "$(code "$mode-next")" = 200 ] && [ -n "$(body "$mode-next")" ] &&
+	[ "$(body "$mode-next")" != "$backend" ]
 then
-	echo "  the next request was answered on backend $(body next)"
+	echo "  the next request was answered on backend $(body "$mode-next")"
 else
-	note "the next request answered $(code next) \"$(body next)\""
+	note "the next request answered $(code "$mode-next") \"$(body "$mode-next")\""
 fi
+
+done
 
 echo "--- nothing in the error log that should not be there ---"
 if grep -E '\[alert\]|\[emerg\]|exited on signal|AddressSanitizer' \

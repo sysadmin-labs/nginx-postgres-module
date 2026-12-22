@@ -41,7 +41,8 @@ typedef struct {
     ngx_postgres_upstream_srv_conf_t  *srv_conf;
     ngx_connection_t                  *connection;
     PGconn                            *pgconn;
-    struct sockaddr                    sockaddr;
+    /* as in ngx_postgres_upstream_peer_data_t */
+    struct sockaddr_storage            sockaddr;
     socklen_t                          socklen;
     ngx_str_t                          name;
     ngx_postgres_statement_t           statements[NGX_POSTGRES_MAX_STATEMENTS];

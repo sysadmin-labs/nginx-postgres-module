@@ -73,7 +73,9 @@ typedef struct {
     ngx_postgres_state_t               state;
     ngx_str_t                          query;
     ngx_str_t                          name;
-    struct sockaddr                    sockaddr;
+    /* room for any address, a Unix socket's included, which is longer
+     * than a struct sockaddr */
+    struct sockaddr_storage            sockaddr;
     unsigned                           failed;
     ngx_postgres_statement_t          statements[NGX_POSTGRES_MAX_STATEMENTS];
     /* a statement on its way to the server, between PQsendPrepare() and

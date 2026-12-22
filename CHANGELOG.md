@@ -6,6 +6,20 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **The pool wrote past a Unix socket's address.**  The pool kept the
+  server's address in a `struct sockaddr`, sixteen bytes, and a Unix
+  socket's address is 110.  The first time a connection went back to the
+  pool, all of it was copied in, over the address length and the start of
+  the table of statements prepared on that connection: the statement
+  prepared on the first request was gone from the table, and the next one
+  failed with `prepared statement "ngxp0" already exists` and went out
+  unprepared.  The address length the copy left behind was 0, so
+  `mode=multi`, which looks a pooled connection up by its address, never
+  found one again and opened a new connection for every request.  ASan
+  does not see either, the copy stays inside the pool's entry.  Both
+  structures now hold a `struct sockaddr_storage`, and `ci/reuse.sh` runs
+  both modes over the socket.
+
 - **A pooled connection that could not take its query killed the worker.**
   A connection taken from the pool was given its query from inside the
   peer's `get()`, which nginx calls in the middle of

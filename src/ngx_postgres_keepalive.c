@@ -109,7 +109,7 @@ ngx_postgres_keepalive_get_peer_single(ngx_peer_connection_t *pc,
 
         pc->name = &pgp->name;
 
-        pc->sockaddr = &pgp->sockaddr;
+        pc->sockaddr = (struct sockaddr *) &pgp->sockaddr;
         pc->socklen = item->socklen;
 
         /* Inherit list of prepared statements */
@@ -271,8 +271,8 @@ ngx_postgres_keepalive_free_peer(ngx_peer_connection_t *pc,
         c->read->log = ngx_cycle->log;
         c->write->log = ngx_cycle->log;
 
-        item->socklen = pc->socklen;
-        ngx_memcpy(&item->sockaddr, pc->sockaddr, pc->socklen);
+        item->socklen = ngx_min(pc->socklen, sizeof(item->sockaddr));
+        ngx_memcpy(&item->sockaddr, pc->sockaddr, item->socklen);
 
         item->pgconn = pgp->pgconn;
 

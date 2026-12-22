@@ -334,8 +334,11 @@ database while that query waits: as a plain query, as a statement prepared
 for the first time, and with the timeout running out, the client going away
 or the server ending the connection in the middle of that prepare.
 
-`ci/reuse.sh` ends the server's session behind a connection in the pool
-and sends the next request onto it.  It stops the worker meanwhile, so that
+`ci/reuse.sh` runs the pool over the server's Unix socket, in both modes.
+It checks that the second request runs on the backend of the first and
+that a prepared query finds its statement again; then it ends the server's
+session behind a connection in the pool and sends the next request onto
+it.  It stops the worker meanwhile, so that
 the pool takes in the server's last message without noticing that the
 connection is gone, and it talks to the server over its Unix socket, where
 the query then cannot even be sent.  That request may fail; the worker has
