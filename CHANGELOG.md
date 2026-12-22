@@ -6,6 +6,17 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **Two prepared queries with the same hash were one statement.**  A
+  connection remembered what it had prepared by `ngx_hash_key()` of the
+  query and named the statement after that hash, and the hash is
+  key * 31 + byte: `Aa` and `BB` give the same value.  Two locations whose
+  queries differed only there shared one entry on a pooled connection, and
+  whichever came second ran the statement of the first, answering with the
+  other location's rows and no error anywhere.  An entry keeps the query
+  text now, in the pool of the connection it belongs to; the hash only
+  finds the candidates, and a statement is named after its slot in the
+  table, which no other statement on that connection shares.
+
 - **A statement prepared for the first time stopped the whole worker.**  The
   README said the module never waits on the database, and everywhere else
   that held.  But a query sent down the prepared path, one that starts with

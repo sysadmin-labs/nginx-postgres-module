@@ -43,6 +43,18 @@
 #define NGX_POSTGRES_MAX_STATEMENTS  256
 
 
+/* One entry of that table: the query as it was prepared, and its hash to
+ * look it up by.  The hash alone is not the statement, two queries can
+ * share one.  The text lives in the pool of the connection it was prepared
+ * on and goes away with it.  An entry is free while query.data is NULL,
+ * and the statement in slot n is called "ngxp<n>" on the server.
+ */
+typedef struct {
+    ngx_uint_t                          hash;
+    ngx_str_t                           query;
+} ngx_postgres_statement_t;
+
+
 extern ngx_module_t  ngx_postgres_module;
 
 

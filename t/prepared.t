@@ -17,27 +17,12 @@
 # the table is what the next one finds.
 
 use Test::Nginx::Socket 'no_plan';
-use Config;
 
 repeat_each(2);
 
-# The name the module gives the statement for a query: "ngxp" and
-# ngx_hash_key() of the query as sent, key * 31 + byte, in an ngx_uint_t,
-# which is as wide as a pointer.
-sub statement_name {
-    my ($query) = @_;
-    require Math::BigInt;
-    # a BigInt, not 2 ** 64: that is a floating point number, and BigInt
-    # takes it at the precision it prints with
-    my $mod = Math::BigInt->new(2)->bpow($Config{ptrsize} * 8);
-    my $key = Math::BigInt->new(0);
-    for my $c (unpack 'C*', $query) {
-        $key = ($key * 31 + $c) % $mod;
-    }
-    return "ngxp$key";
-}
-
-our $impostor = statement_name('select name from cats where id = $1');
+# The statement in slot n of a connection's table is called "ngxp<n>", and
+# the first one a fresh connection prepares goes into slot 0.
+our $impostor = 'ngxp0';
 
 run_tests();
 
@@ -287,3 +272,39 @@ connection.
 --- no_error_log
 failed to prepare statement
 prepared statement "ngxp
+
+
+
+=== TEST 11: two queries that hash alike are still two statements
+"Aa" and "BB" come out the same under ngx_hash_key(), 65 * 31 + 97 and
+66 * 31 + 66, so these two queries have one hash.  A connection that went
+by the hash alone took the second for the first and answered "Aa" to both.
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+        postgres_keepalive max=1;
+    }
+--- config
+    location = /aa {
+        postgres_pass pg;
+        postgres_query ":select 'Aa' where :i:arg_x > 0";
+        postgres_output value;
+    }
+
+    location = /bb {
+        postgres_pass pg;
+        postgres_query ":select 'BB' where :i:arg_x > 0";
+        postgres_output value;
+    }
+
+    location = /count {
+        postgres_pass pg;
+        postgres_query "select count(*) from pg_prepared_statements";
+        postgres_output value;
+    }
+--- request eval
+["GET /aa?x=1", "GET /bb?x=1", "GET /aa?x=1", "GET /bb?x=1", "GET /count"]
+--- response_body eval
+["Aa", "BB", "Aa", "BB", "2"]
+--- no_error_log
+failed to prepare statement

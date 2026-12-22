@@ -68,7 +68,7 @@ typedef struct {
     ngx_str_t                          name;
     struct sockaddr                    sockaddr;
     unsigned                           failed;
-    ngx_uint_t                        statements[NGX_POSTGRES_MAX_STATEMENTS];
+    ngx_postgres_statement_t          statements[NGX_POSTGRES_MAX_STATEMENTS];
     /* a statement on its way to the server, between PQsendPrepare() and
      * the result that says whether it is there */
     ngx_postgres_prepare_t             prepare;

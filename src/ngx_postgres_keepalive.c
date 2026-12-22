@@ -57,7 +57,8 @@ ngx_postgres_keepalive_init(ngx_pool_t *pool,
         cached[i].srv_conf = pgscf;
         ngx_uint_t j;
         for (j = 0; j < NGX_POSTGRES_MAX_STATEMENTS; j++)
-            cached[i].statements[j] = 0;
+            ngx_memzero(&cached[i].statements[j],
+                        sizeof(ngx_postgres_statement_t));
 
 //        fprintf(stdout, "keepalive init %p\n", cached[i].statements);
     }

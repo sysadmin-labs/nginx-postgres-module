@@ -630,14 +630,30 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
          * server's answer and stopped the whole worker for as long as the
          * server took over it.  It is PQsendPrepare() now, the answer is
          * read by ngx_postgres_upstream_get_prepare() as it arrives, and
-         * the hash goes into the table only once that answer says the
+         * the query goes into the table only once that answer says the
          * statement is there.
+         *
+         * An entry used to be the hash and nothing else, and the statement
+         * was named after it.  ngx_hash_key() is key * 31 + byte, "Aa" and
+         * "BB" give the same value, and so two queries that differed only
+         * there were one statement to the connection: the second ran the
+         * first.  The hash is a shortcut now and the text decides, and the
+         * statement is named after its slot, which no other one on the
+         * connection has.
          */
-        ngx_uint_t  prepared_hash = ngx_hash_key(query, ngx_strlen(query));
+        size_t      query_len = ngx_strlen(query);
+        ngx_uint_t  prepared_hash = ngx_hash_key(query, query_len);
         ngx_uint_t  n, matched = 0;
 
-        for (n = 0; n < NGX_POSTGRES_MAX_STATEMENTS && pgdt->statements[n]; n++) {
-            if (pgdt->statements[n] == prepared_hash) {
+        for (n = 0;
+             n < NGX_POSTGRES_MAX_STATEMENTS && pgdt->statements[n].query.data;
+             n++)
+        {
+            if (pgdt->statements[n].hash == prepared_hash
+                && pgdt->statements[n].query.len == query_len
+                && ngx_memcmp(pgdt->statements[n].query.data, query,
+                              query_len) == 0)
+            {
                 matched = 1;
                 break;
             }
@@ -666,7 +682,7 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
                 return NGX_ERROR;
             }
 
-            ngx_sprintf((u_char *) prepared_name, "ngxp%ui%Z", prepared_hash);
+            ngx_sprintf((u_char *) prepared_name, "ngxp%ui%Z", n);
 
             if (matched) {
                 pgrc = PQsendQueryPrepared(pgdt->pgconn, prepared_name,
@@ -815,8 +831,27 @@ ngx_postgres_upstream_get_prepare(ngx_http_request_t *r, ngx_connection_t *pgxc,
     pgxc->log->action = "sending query to PostgreSQL database";
 
     if (pp->ok && !pp->failed) {
-        /* the server has it, so this connection remembers it */
-        pgdt->statements[pp->slot] = pp->hash;
+        /* The server has it, so this connection remembers it, in memory
+         * that lives as long as the connection does.  A connection without
+         * a pool has nowhere to keep it, and is not used further.
+         */
+        size_t   len = ngx_strlen(pp->query);
+        u_char  *text = NULL;
+
+        if (pgxc->pool) {
+            text = ngx_pnalloc(pgxc->pool, len);
+        }
+
+        if (text == NULL) {
+            dd("returning NGX_ERROR");
+            return NGX_ERROR;
+        }
+
+        ngx_memcpy(text, pp->query, len);
+
+        pgdt->statements[pp->slot].hash = pp->hash;
+        pgdt->statements[pp->slot].query.data = text;
+        pgdt->statements[pp->slot].query.len = len;
 
         pgrc = PQsendQueryPrepared(pgdt->pgconn, pp->name, pp->nparams,
                                    pp->values, NULL, NULL, 0);
