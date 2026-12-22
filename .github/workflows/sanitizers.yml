@@ -82,6 +82,19 @@ jobs:
       - name: A pooled connection whose server went away, under the sanitizers
         run: ci/reuse.sh "$HOME/nginx/sbin/nginx"
 
+      - name: Open connections with UBSan stopping at the first report
+        # halt_on_error=1 for this step only: a report ends the worker, and
+        # the pool's count fails, wherever the report would have been
+        # written.  The suite cannot run like this.  It logs at debug
+        # level, and nginx's own debug lines hand an empty string's NULL
+        # to memcpy() on nearly every request; UBSan reports a place in the
+        # code once per process, so that report would also hide every
+        # later one from the same place.  ci/pool.sh logs at info and
+        # opens and reuses connections by the dozen.
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1,halt_on_error=1,suppressions=${{ github.workspace }}/ci/ubsan.suppress
+        run: ci/pool.sh "$HOME/nginx/sbin/nginx"
+
       - name: What nginx said, if something failed
         if: failure()
         run: |

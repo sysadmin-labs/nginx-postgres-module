@@ -188,6 +188,10 @@ ngx_postgres_handler(ngx_http_request_t *r)
     u->schema.len = sizeof("postgres://") - 1;
     u->schema.data = (u_char *) "postgres://";
 
+    /* There is no URI to a database, but nginx puts u->uri into every
+     * error line about this request, as %V, and one never set is NULL. */
+    ngx_str_set(&u->uri, "");
+
     u->output.tag = (ngx_buf_tag_t) &ngx_postgres_module;
 
     u->conf = &pglcf->upstream;

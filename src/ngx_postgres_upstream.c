@@ -280,6 +280,7 @@ ngx_postgres_upstream_get_peer(ngx_peer_connection_t *pc, void *data)
     ngx_int_t                           rc;
     u_char                             *connstring, *last;
     size_t                              len;
+    ngx_str_t                           dbname, user, password;
 
     dd("entering");
 
@@ -371,18 +372,38 @@ ngx_postgres_upstream_get_peer(ngx_peer_connection_t *pc, void *data)
 #endif
     }
 
+    /* An option that postgres_server was not given has no data at all,
+     * not an empty string, and %V hands that NULL on to memcpy() along
+     * with its length of 0, which is undefined behaviour all the same.
+     */
+    dbname = peer->dbname;
+    user = peer->user;
+    password = peer->password;
+
+    if (dbname.data == NULL) {
+        ngx_str_set(&dbname, "");
+    }
+
+    if (user.data == NULL) {
+        ngx_str_set(&user, "");
+    }
+
+    if (password.data == NULL) {
+        ngx_str_set(&password, "");
+    }
+
     if(peer->family != AF_UNIX)
         last = ngx_snprintf(connstring, len - 1,
                             "hostaddr=%V port=%d dbname=%V user=%V password=%V"
                             " sslmode=disable",
-                            &peer->host, peer->port, &peer->dbname, &peer->user,
-                            &peer->password);
+                            &peer->host, peer->port, &dbname, &user,
+                            &password);
     else
         last = ngx_snprintf(connstring, len - 1,
                             "host=%s port=%d dbname=%V user=%V password=%V"
                             " sslmode=disable",
-                            &peer->host.data[5], peer->port, &peer->dbname, &peer->user,
-                            &peer->password);
+                            &peer->host.data[5], peer->port, &dbname, &user,
+                            &password);
     *last = '\0';
 
     dd("PostgreSQL connection string: %s", connstring);

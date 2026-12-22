@@ -6,6 +6,16 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **Two empty strings went to `memcpy()` as NULL.**  An option that
+  `postgres_server` was not given, the password above all, has no data
+  at all, and building the connection string with `%V` handed that NULL
+  to `memcpy()` with a length of 0: undefined behaviour on every new
+  connection, which UBSan reports.  Behind it, only visible once the
+  first was gone, the request's `u->uri`, which the module never set and
+  nginx writes into every error line about the request.  Both are empty
+  strings now.  The sanitizer job opens connections through `ci/pool.sh`
+  with UBSan stopping at its first report, which failed on both.
+
 - **The pool wrote past a Unix socket's address.**  The pool kept the
   server's address in a `struct sockaddr`, sixteen bytes, and a Unix
   socket's address is 110.  The first time a connection went back to the
