@@ -66,10 +66,12 @@ it afterwards, `reject` answers `503`.
 
 `mode=multi` hands a pooled connection only to a request for the
 `postgres_server` line it was opened for, so it is logged in to that line's
-database as that line's user.  An upstream whose lines differ in `dbname=`,
-`user=` or `password=`, even when they all name the same server, needs it.
-`mode=single` hands out whichever connection is in the pool, whatever line
-it was opened for; it is for an upstream whose lines all log in alike.
+database as that line's user.  `mode=single` hands out whichever
+connection is in the pool, whatever line it was opened for, which is only
+safe while the lines all log in alike.  So an upstream with `mode=single`,
+or with no `postgres_keepalive` at all, whose lines differ in `dbname=`,
+`user=` or `password=` works as `mode=multi` does, and nginx says so with
+a `notice` when it starts.
 
 A pooled connection whose server has gone away is noticed only when the
 next request is sent on it, and that request answers `500`; the module

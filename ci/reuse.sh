@@ -42,10 +42,12 @@
 # Both keepalive modes are tried, each with a pool of its own: each has
 # its own way out of the pool.
 #
-# Last, mode=multi with two server lines on the same socket, logged in as
-# two roles on two databases.  The pool used to look a connection up by the
-# server's address alone, so a request for one line could be handed the
-# connection the other one had opened, with the other role's rights.  The
+# Last, two server lines on the same socket, logged in as two roles on two
+# databases, in three upstreams: mode=multi, no postgres_keepalive at all,
+# which is mode=single by default, and mode=single said outright.  The pool
+# used to hand a request for one line the connection the other one had
+# opened, with the other role's rights: mode=multi because it compared the
+# server's address only, mode=single because it compares nothing.  The
 # requests alternate between the two lines, round robin, and each has to
 # run as its own role, on its own database, and on the backend that line
 # had before.
@@ -153,14 +155,16 @@ for mode in single multi; do
 "
 done
 
-locations="$locations
-        location = /roles/who {
-            postgres_pass roles;
+for roles in multi default single; do
+	locations="$locations
+        location = /roles/$roles {
+            postgres_pass roles_$roles;
             postgres_query \"select current_user || ' ' || current_database()
                             || ' ' || pg_backend_pid()\";
             postgres_output value;
         }
 "
+done
 
 cat > "$WORK/conf/nginx.conf" <<EOF
 $ngx_load
@@ -190,10 +194,21 @@ http {
         postgres_keepalive max=1 mode=multi;
     }
 
-    upstream roles {
+    upstream roles_multi {
         postgres_server unix:$SOCKDIR port=$PGPORT dbname=$DB user=ci_reuse_a;
         postgres_server unix:$SOCKDIR port=$PGPORT dbname=postgres user=ci_reuse_b;
         postgres_keepalive max=2 mode=multi;
+    }
+
+    upstream roles_default {
+        postgres_server unix:$SOCKDIR port=$PGPORT dbname=$DB user=ci_reuse_a;
+        postgres_server unix:$SOCKDIR port=$PGPORT dbname=postgres user=ci_reuse_b;
+    }
+
+    upstream roles_single {
+        postgres_server unix:$SOCKDIR port=$PGPORT dbname=$DB user=ci_reuse_a;
+        postgres_server unix:$SOCKDIR port=$PGPORT dbname=postgres user=ci_reuse_b;
+        postgres_keepalive max=2 mode=single;
     }
 
     server {
@@ -379,24 +394,26 @@ fi
 
 done
 
-echo "--- mode=multi: two server lines on one socket, two roles ---"
+for roles in multi default single; do
+
+echo "--- $roles: two server lines on one socket, two roles ---"
 
 # Round robin over the two lines, starting with the first: requests 1, 3
 # and 5 are for ci_reuse_a on $DB, 2, 4 and 6 for ci_reuse_b on postgres.
 first_a=
 first_b=
 for n in 1 2 3 4 5 6; do
-	get "roles-$n" /roles/who
+	get "roles-$roles-$n" "/roles/$roles"
 	who_user='' who_db='' who_pid=''
 	# the body has no newline at its end, so read reports a failure
-	read -r who_user who_db who_pid < "$WORK/out/roles-$n.body" || true
+	read -r who_user who_db who_pid < "$WORK/out/roles-$roles-$n.body" || true
 	if [ $((n % 2)) = 1 ]; then
 		want="ci_reuse_a $DB"
 	else
 		want="ci_reuse_b postgres"
 	fi
-	if [ "$(code "roles-$n")" != 200 ] || [ "$who_user $who_db" != "$want" ]; then
-		note "request $n, for $want, ran as \"$who_user $who_db\" ($(code "roles-$n"))"
+	if [ "$(code "roles-$roles-$n")" != 200 ] || [ "$who_user $who_db" != "$want" ]; then
+		note "request $n, for $want, ran as \"$who_user $who_db\" ($(code "roles-$roles-$n"))"
 		continue
 	fi
 	if [ $((n % 2)) = 1 ]; then
@@ -412,6 +429,21 @@ done
 if [ -n "$first_a" ] && [ -n "$first_b" ] && [ "$first_a" != "$first_b" ]; then
 	echo "  six requests, each as its own role on its own database," \
 		"on backends $first_a and $first_b"
+fi
+
+done
+
+# The two upstreams that were left at mode=single say at startup that they
+# match by line instead.
+if [ "$(grep -c 'log in differently' "$WORK/logs/error.log")" -ge 2 ]; then
+	echo "  the notice at startup names both mode=single upstreams"
+else
+	note "no notice at startup that mode=single matches by line here"
+fi
+if grep 'log in differently' "$WORK/logs/error.log" |
+	grep -E 'upstream "(single|multi|roles_multi)"'
+then
+	note "the notice names an upstream it is not for"
 fi
 
 echo "--- nothing in the error log that should not be there ---"

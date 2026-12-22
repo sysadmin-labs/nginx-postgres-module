@@ -6,6 +6,18 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **Security: the default pool could run a request as another server
+  line's user.**  `mode=single`, which is also what an upstream without
+  `postgres_keepalive` gets, hands out whichever connection is in the
+  pool.  In an upstream whose `postgres_server` lines log in differently,
+  by `dbname=`, `user=` or `password=`, a request for one line could run
+  logged in as the other line's role, on the other line's database,
+  without anyone having set anything.  `ci/reuse.sh` shows it for both: the
+  requests for the second line ran as the first line's role.  Such an
+  upstream now matches by line, as `mode=multi` does, and says so with a
+  `notice` at startup; an upstream whose lines all log in alike works as
+  before, and no configuration stops loading.
+
 - **Security: `mode=multi` could run a request as another server line's
   user.**  The pool looked a connection up by the server's address alone.
   Two `postgres_server` lines on the same server with another `dbname=` or

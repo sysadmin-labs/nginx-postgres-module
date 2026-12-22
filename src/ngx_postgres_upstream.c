@@ -37,6 +37,14 @@
 #include "ngx_postgres_processor.h"
 
 
+static ngx_uint_t
+ngx_postgres_same_str(ngx_str_t *a, ngx_str_t *b)
+{
+    return a->len == b->len
+           && (a->len == 0 || ngx_memcmp(a->data, b->data, a->len) == 0);
+}
+
+
 ngx_int_t
 ngx_postgres_upstream_init(ngx_conf_t *cf, ngx_http_upstream_srv_conf_t *uscf)
 {
@@ -120,6 +128,34 @@ ngx_postgres_upstream_init(ngx_conf_t *cf, ngx_http_upstream_srv_conf_t *uscf)
 
     pgscf->peers = peers;
     pgscf->active_conns = 0;
+
+    /* mode=single, which is also what an upstream without
+     * postgres_keepalive gets, hands out whichever connection is in the
+     * pool.  Where the lines log in differently that would run a request
+     * as another line's user, so such an upstream matches by line, as
+     * mode=multi does, and says so.
+     */
+    if (pgscf->max_cached && pgscf->single) {
+        for (i = 1; i < peers->number; i++) {
+            if (!ngx_postgres_same_str(&peers->peer[i].dbname,
+                                       &peers->peer[0].dbname)
+                || !ngx_postgres_same_str(&peers->peer[i].user,
+                                          &peers->peer[0].user)
+                || !ngx_postgres_same_str(&peers->peer[i].password,
+                                          &peers->peer[0].password))
+            {
+                ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                              "postgres: the \"postgres_server\" lines of"
+                              " upstream \"%V\" in %s:%ui log in differently,"
+                              " so its pool hands a connection only to the"
+                              " line it was opened for, as with mode=multi",
+                              &uscf->host, uscf->file_name, uscf->line);
+
+                pgscf->single = 0;
+                break;
+            }
+        }
+    }
 
     if (pgscf->max_cached) {
         dd("returning");
