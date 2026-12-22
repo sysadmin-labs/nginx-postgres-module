@@ -451,3 +451,44 @@ GET /t
 --- error_code: 500
 --- error_log
 postgres: the partial ":@:cond" is nested more than 8 deep
+
+
+
+=== TEST 19: a query with a variable in it that ends in a parameter
+A query with a variable in it is put together per request in a buffer of
+exactly its length, with nothing after it.  The parser used to look for
+the end of a name, and copy the tail, one byte past that.  Only ASan sees
+it: the run under the sanitizers is the one this block is for.
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select name from cats where name <> '$arg_not' and id = :i:arg_id";
+        postgres_output value;
+    }
+--- request
+GET /t?not=x&id=3
+--- response_body chop
+tom
+
+
+
+=== TEST 20: the same with the query from $sql
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+    }
+--- config
+    location = /t {
+        set $sql "select name from cats where name <> '$arg_not' and id = :i:arg_id";
+        postgres_pass pg;
+        postgres_query ":list";
+        postgres_output value;
+    }
+--- request
+GET /t?not=x&id=1
+--- response_body chop
+bob

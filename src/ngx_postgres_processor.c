@@ -521,26 +521,56 @@ ngx_postgres_partial_generate(ngx_http_request_t *r, char *query, u_char *key,
     return rc;
 }
 
+/* A parameter name as generate_prepared_query() remembers it, ":name" from
+ * p up to f, copied and with a NUL after it: the name is compared against
+ * later ones by strncmp(), and the query it was found in has no NUL at its
+ * end.
+ */
+static char *
+ngx_postgres_param_name(ngx_http_request_t *r, u_char *p, u_char *f)
+{
+    char  *name;
+
+    name = ngx_pnalloc(r->pool, f - p + 1);
+    if (name == NULL) {
+        return NULL;
+    }
+
+    ngx_memcpy(name, p, f - p);
+    name[f - p] = '\0';
+
+    return name;
+}
+
+
 /* Returns the length of the query, or -1 when a partial is missing; the
  * reason is in the log then.
  */
 int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, int len, int *paramnum, Oid *types, char **values, char **names) {
+    /* Nothing here may look past data + len.  A query with a variable in
+     * it, and $sql, are not followed by a NUL or by anything else of ours,
+     * so a byte past the end belongs to whatever comes after them in the
+     * pool.  AT() is the byte at q, or a NUL past the end.
+     */
+#define AT(q)  ((q) < end ? *(q) : '\0')
+
     // compute size for placeholders
     u_char *p = data;
+    u_char *end = data + len;
     int size = len;
     if (query == NULL) {
         for (; p < data + len; p++) {
-            if (*p == ':' && (is_variable_character((char*)(p + 1)) || *(p + 1) == ':' ||  *(p + 1) == '@')) {
+            if (*p == ':' && ((p + 1 < end && is_variable_character((char*)(p + 1))) || AT(p + 1) == ':' || AT(p + 1) == '@')) {
                 // leave double colon as is
-                if (*(p + 1) == ':') {
+                if (AT(p + 1) == ':') {
                     p++;
                 // :@:query denotes subquery partial
-                } else if (*(p + 2) == ':' && *(p + 1) == '@') {
+                } else if (AT(p + 2) == ':' && AT(p + 1) == '@') {
                     size -= 2; // :t
                     p += 2;
 
                     u_char *f = p + 1;
-                    while (is_variable_character((char*)f))
+                    while (f < end && is_variable_character((char*)f))
                         f++;
                     size -= f - p - 1; // :name
 
@@ -551,12 +581,12 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                     size += newsize; // expanded :sql
                 } else {
                     // typed param
-                    if (*(p + 2) == ':') {
+                    if (AT(p + 2) == ':') {
                         size -= 2; // :t
                         p += 2;
                     }
                     u_char *f = p + 1;
-                    while (is_variable_character((char*)f))
+                    while (f < end && is_variable_character((char*)f))
                         f++;
                     size -= f - p; // :name
 
@@ -568,7 +598,10 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                         }
                     }
                     if (i == *paramnum) {
-                        names[*paramnum] = (char *) p;
+                        names[*paramnum] = ngx_postgres_param_name(r, p, f);
+                        if (names[*paramnum] == NULL) {
+                            return -1;
+                        }
                         (*paramnum)++;
                     }
                     char placeholder_name[16];
@@ -585,8 +618,8 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
         u_char *lastcut = data;
         int counter = 0;
         for (; p < data + len; p++) {
-            if (*p == ':' && (is_variable_character((char*)(p + 1)) || *(p + 1) == ':' || *(p + 1) == '@')) {
-                if (*(p + 1) == ':') {
+            if (*p == ':' && ((p + 1 < end && is_variable_character((char*)(p + 1))) || AT(p + 1) == ':' || AT(p + 1) == '@')) {
+                if (AT(p + 1) == ':') {
                     p++;
                     continue;
                 }
@@ -597,11 +630,11 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                 counter += p - lastcut;
 
                 // partial
-                if (*(p + 2) == ':' && *(p + 1) == '@') {
+                if (AT(p + 2) == ':' && AT(p + 1) == '@') {
                     p += 2;
 
                     u_char *f = p + 1;
-                    while (is_variable_character((char*)f))
+                    while (f < end && is_variable_character((char*)f))
                         f++;
 
                     // copy middle side
@@ -619,7 +652,7 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                 // typed param
                 } else {
                     int type = 0;
-                    if (*(p + 2) == ':') {
+                    if (AT(p + 2) == ':') {
                         switch (*(p + 1)) {
                             case 't': case 's':
                                 type = 25;
@@ -645,7 +678,7 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                     }
 
                     u_char *f = p + 1;
-                    while (is_variable_character((char*)f))
+                    while (f < end && is_variable_character((char*)f))
                         f++;
 
 
@@ -668,13 +701,19 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
 
                         if (param_value != NULL && !param_value->not_found) {
                             char *final_value = ngx_palloc(r->pool, (param_value->len) + 1);
+                            if (final_value == NULL) {
+                                return -1;
+                            }
                             strncpy(final_value, (char *) param_value->data, param_value->len);
                             strncpy(final_value + (param_value->len), "\0", 1);
                             values[*paramnum] = final_value;
                         } else {
                             values[*paramnum] = NULL;
                         }
-                        names[*paramnum] = (char *) p;
+                        names[*paramnum] = ngx_postgres_param_name(r, p, f);
+                        if (names[*paramnum] == NULL) {
+                            return -1;
+                        }
                         types[*paramnum] = type;
                         (*paramnum)++;
                     }
@@ -694,7 +733,7 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
                 }
             }
         }
-        memcpy(query + counter, lastcut, data + len - lastcut + 1);
+        memcpy(query + counter, lastcut, data + len - lastcut);
         counter += data + len - lastcut;
         memcpy(query + counter, "\0", 1);
         //fprintf(stdout, "Final query: [%d/%d/%d] [%lu] %s\n", strlen(query), size, counter, strlen(query), query);
@@ -702,6 +741,8 @@ int generate_prepared_query(ngx_http_request_t *r, char *query, u_char *data, in
     }
     //fprintf(stdout, "Paramnum is %d\n", paramnum);
     return size;
+
+#undef AT
 }
 
 /* Turn a query that starts with a colon into the text, types and values of

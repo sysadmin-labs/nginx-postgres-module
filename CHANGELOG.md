@@ -6,6 +6,19 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **The parser of a prepared query read past its end.**  It looked one and
+  two bytes ahead for a colon, ran to the end of a name without looking
+  where the query ended, and copied the tail with one byte more than it
+  had.  A query written straight into the configuration ends in the NUL
+  the configuration parser leaves behind, which is why the suite never
+  noticed; one with a variable in it, or one from `$sql`, is put together
+  in a buffer of exactly its length.  ASan reports a heap-buffer-overflow
+  in `is_variable_character()` for
+  `:select ... where name <> '$arg_not' and id = :i:arg_id`.  Every look
+  ahead stops at the end of the query now, and a parameter name is kept as
+  a copy with a NUL after it, because later names are compared against it
+  with `strncmp()`.
+
 - **The two forms that build a prepared query out of variables killed the
   worker.**  `:list` takes the query from `$sql`, and `:@:key` puts in the
   value under `key` of a JSON object in `$meta`.  Neither looked at what
