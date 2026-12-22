@@ -68,6 +68,11 @@ it afterwards, `reject` answers `503`.
 by database and user -- which is what a configuration with several
 `dbname=` or `user=` values in one upstream needs.
 
+A pooled connection whose server has gone away is noticed only when the
+next request is sent on it, and that request answers `500`; the module
+does not try again on a fresh connection.  The connection is closed, and
+the request after it gets a new one.
+
 ### postgres\_pass
 
 **syntax:** `postgres_pass <upstream>`
@@ -306,6 +311,7 @@ ci/postgres.sh
 TEST_NGINX_BINARY=/tmp/nginx-postgres/sbin/nginx prove -r t/
 ci/pool.sh /tmp/nginx-postgres/sbin/nginx
 ci/prepare.sh /tmp/nginx-postgres/sbin/nginx
+ci/reuse.sh /tmp/nginx-postgres/sbin/nginx
 ```
 
 `ci/postgres.sh` starts a cluster of its own in `ci-work/`, with the rows
@@ -327,6 +333,14 @@ parks a query there, and asks a location that has nothing to do with the
 database while that query waits: as a plain query, as a statement prepared
 for the first time, and with the timeout running out, the client going away
 or the server ending the connection in the middle of that prepare.
+
+`ci/reuse.sh` ends the server's session behind a connection in the pool
+and sends the next request onto it.  It stops the worker meanwhile, so that
+the pool takes in the server's last message without noticing that the
+connection is gone, and it talks to the server over its Unix socket, where
+the query then cannot even be sent.  That request may fail; the worker has
+to survive it, and the one after it has to be answered on a new
+connection.
 
 ## License
 

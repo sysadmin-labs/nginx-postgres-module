@@ -52,6 +52,9 @@ jobs:
           PREPARE_VALGRIND=1 PREPARE_DEADLINE=20 \
             ci/prepare.sh "$HOME/nginx/sbin/nginx"
 
+      - name: A pooled connection whose server went away, under valgrind
+        run: REUSE_VALGRIND=1 ci/reuse.sh "$HOME/nginx/sbin/nginx"
+
       - name: What nginx said, if something failed
         if: failure()
         run: |

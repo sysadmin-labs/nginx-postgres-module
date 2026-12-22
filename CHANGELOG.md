@@ -6,6 +6,24 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **A pooled connection that could not take its query killed the worker.**
+  A connection taken from the pool was given its query from inside the
+  peer's `get()`, which nginx calls in the middle of
+  `ngx_http_upstream_connect()`.  When the query could not be sent, the
+  module ended the request right there and closed the connection, and
+  nginx went on with the connection `get()` had handed it: NULL, signal 11
+  at `c->requests++`.  It takes a server that ended the session while the
+  connection sat in the pool, with the pool reading the server's last
+  message but not yet the end of the stream; over a Unix socket the query
+  then fails at once.  `ci/reuse.sh` builds exactly that, and ASan reports
+  the SEGV in `ngx_http_upstream_connect()` every time.
+
+  `get()` now only says the connection is there and posts its write event,
+  as for a fresh connection the module's write handler sends the query in
+  the next step, and an error there ends the request the ordinary way.  The
+  request on the dead connection still answers 500; the worker lives on,
+  and the next request gets a new connection.
+
 - **`select *` under a prepared statement failed after the table changed.**
   A prepared statement keeps the result columns it was planned with, and
   once the table gained or lost a column the server refused to run it:

@@ -1,8 +1,8 @@
 # created by the test suite
 t/servroot/
 
-# created by ci/build.sh, ci/postgres.sh, ci/reload.sh, ci/pool.sh and
-# ci/prepare.sh
+# created by ci/build.sh, ci/postgres.sh, ci/reload.sh, ci/pool.sh,
+# ci/prepare.sh and ci/reuse.sh
 ci-work/
 # created by the sanitizer workflow
 sanlog/

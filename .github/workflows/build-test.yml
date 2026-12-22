@@ -69,6 +69,11 @@ jobs:
         # and asks another location meanwhile; see ci/prepare.sh.
         run: ci/prepare.sh "$HOME/nginx/sbin/nginx"
 
+      - name: A pooled connection whose server went away
+        # The server ends the session behind a connection in the pool, and
+        # the next request takes it; see ci/reuse.sh.
+        run: ci/reuse.sh "$HOME/nginx/sbin/nginx"
+
       - name: What nginx said, if something failed
         if: failure()
         run: |
@@ -122,6 +127,11 @@ jobs:
         run: |
           PREPARE_LOAD_MODULE="$HOME/nginx/modules/ngx_postgres_module.so" \
             ci/prepare.sh "$HOME/nginx/sbin/nginx"
+
+      - name: A pooled connection whose server went away, loaded
+        run: |
+          REUSE_LOAD_MODULE="$HOME/nginx/modules/ngx_postgres_module.so" \
+            ci/reuse.sh "$HOME/nginx/sbin/nginx"
 
       - name: What nginx said, if something failed
         if: failure()

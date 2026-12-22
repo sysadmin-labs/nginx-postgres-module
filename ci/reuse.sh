@@ -1,0 +1,319 @@
+#!/bin/sh
+#
+# Take a pooled connection whose server has gone away and see that the
+# worker survives the next request on it.
+#
+# A connection taken from the pool used to be given its query from inside
+# the peer's get(), which nginx calls while it is still in the middle of
+# setting up the upstream connection.  When the query could not even be
+# sent, the module ended the request right there, closed the connection,
+# and nginx then went on with the connection it had just been handed:
+# NULL, and the worker died on signal 11.
+#
+# Sending fails at once only when the socket says so, and over TCP it does
+# not: the first write to a server that has closed its end succeeds, and
+# the failure shows up later as a read.  Over a Unix socket the write fails
+# with EPIPE at once.  So this script talks to the server over its socket,
+# and puts it in exactly that state:
+#
+#   - one request, which leaves its connection in the pool;
+#   - the worker stopped with SIGSTOP, so that it sees nothing for now;
+#   - pg_terminate_backend() on that connection's backend, and a wait until
+#     the backend process is gone.  The server's last word, a FATAL, and
+#     the end of the stream are both waiting on the socket by then;
+#   - SIGCONT.  The pool's idle handler is woken once, reads the FATAL and
+#     hands it to libpq, which does not look for the end of the stream
+#     after a read that brought data.  The connection stays in the pool,
+#     and libpq still thinks it is good;
+#   - the next request takes it, and the write fails.
+#
+# That request may fail; a connection can die in the pool.  The worker may
+# not, and the request after it has to be answered on a new connection.
+#
+# The pool runs with mode=single.  mode=multi takes a connection from the
+# pool the same way, but finds it by the server's address, and over a Unix
+# socket it does not find it again: it would open a fresh connection every
+# time and never reach the case.
+#
+# usage: ci/reuse.sh <nginx binary>
+#
+# Needs the database ci/postgres.sh sets up, with its socket where that
+# script puts it, and psql, curl, ps and pgrep.
+#
+#     REUSE_PORT            where nginx listens, 18542 by default
+#     REUSE_SOCKET_DIR      the server's socket directory, by default the
+#                           one ci/postgres.sh starts it with
+#     REUSE_LOAD_MODULE     ngx_postgres_module.so, for a loadable build
+#     REUSE_VALGRIND        set to 1 to run nginx under valgrind
+#     PGPORT, PGDATABASE    as for ci/postgres.sh
+
+set -eu
+
+NGINX=${1:?path to the nginx binary missing}
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+WORK=${CI_WORK:-$SRC/ci-work}/reuse
+SOCKDIR=${REUSE_SOCKET_DIR:-${CI_WORK:-$SRC/ci-work}/postgres/run}
+PORT=${REUSE_PORT:-18542}
+PGPORT=${PGPORT:-15432}
+DB=${PGDATABASE:-ngxtest}
+
+command -v curl > /dev/null || { echo "curl(1) is needed" >&2; exit 2; }
+command -v pgrep > /dev/null || { echo "pgrep(1) is needed" >&2; exit 2; }
+
+PSQL=$(command -v psql 2>/dev/null) || true
+if [ -z "$PSQL" ]; then
+	for dir in $(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -rV); do
+		[ -x "$dir/psql" ] && PSQL=$dir/psql && break
+	done
+fi
+[ -n "$PSQL" ] || { echo "psql(1) is needed" >&2; exit 2; }
+
+[ -S "$SOCKDIR/.s.PGSQL.$PGPORT" ] || {
+	echo "ci/reuse.sh: no server socket at $SOCKDIR/.s.PGSQL.$PGPORT" >&2
+	echo "ci/reuse.sh: start the server with ci/postgres.sh, or set REUSE_SOCKET_DIR" >&2
+	exit 2
+}
+
+rm -rf "$WORK"
+mkdir -p "$WORK/conf" "$WORK/logs" "$WORK/out" "$WORK/tmp"
+
+fail=0
+note() {
+	echo "  FAIL: $1" >&2
+	fail=1
+}
+
+sql() {
+	"$PSQL" -h 127.0.0.1 -p "$PGPORT" -U postgres -d "$DB" -X -q -t -A \
+		-v ON_ERROR_STOP=1 -c "$1"
+}
+
+# wait_for <tenths of a second> <command...>: poll until the command
+# succeeds, give up after the bound.
+wait_for() {
+	left=$1
+	shift
+	while [ "$left" -gt 0 ]; do
+		if "$@"; then
+			return 0
+		fi
+		sleep 0.1
+		left=$((left - 1))
+	done
+	return 1
+}
+
+# --------------------------------------------------------------- the nginx
+
+ngx_user=
+if [ "$(id -u)" = 0 ]; then
+	ngx_user="user root $(id -gn);"
+fi
+
+ngx_load=
+if [ -n "${REUSE_LOAD_MODULE:-}" ]; then
+	ngx_load="load_module $REUSE_LOAD_MODULE;"
+fi
+
+cat > "$WORK/conf/nginx.conf" <<EOF
+$ngx_load
+$ngx_user
+daemon off;
+master_process on;
+worker_processes 1;
+pid $WORK/logs/nginx.pid;
+error_log $WORK/logs/error.log info;
+events { worker_connections 64; }
+http {
+    access_log off;
+    client_body_temp_path $WORK/tmp/cb;
+    proxy_temp_path $WORK/tmp/px;
+    fastcgi_temp_path $WORK/tmp/fc;
+    uwsgi_temp_path $WORK/tmp/uw;
+    scgi_temp_path $WORK/tmp/sc;
+    default_type text/plain;
+
+    upstream pg {
+        postgres_server unix:$SOCKDIR port=$PGPORT dbname=$DB user=postgres;
+        postgres_keepalive max=1 mode=single;
+    }
+
+    server {
+        listen 127.0.0.1:$PORT;
+
+        location = /alive {
+            return 200 'alive';
+        }
+
+        location = /pid {
+            postgres_pass pg;
+            postgres_query "select pg_backend_pid()";
+            postgres_output value;
+        }
+    }
+}
+EOF
+
+"$NGINX" -t -c "$WORK/conf/nginx.conf" -p "$WORK" > "$WORK/out/t.log" 2>&1 ||
+	{ cat "$WORK/out/t.log"; exit 1; }
+
+if [ "${REUSE_VALGRIND:-0}" = 1 ]; then
+	set -- valgrind -q --leak-check=full \
+		--suppressions="$SRC/valgrind.suppress" \
+		--log-file="$WORK/out/valgrind.%p.log" "$NGINX"
+else
+	set -- "$NGINX"
+fi
+"$@" -c "$WORK/conf/nginx.conf" -p "$WORK" > "$WORK/out/nginx.out" 2>&1 &
+ngx_pid=$!
+
+stopped=
+cleanup() {
+	if [ -n "$stopped" ]; then
+		kill -CONT "$stopped" 2>/dev/null || true
+	fi
+	if [ -f "$WORK/logs/nginx.pid" ]; then
+		kill -QUIT "$(cat "$WORK/logs/nginx.pid")" 2>/dev/null || true
+	fi
+	wait "$ngx_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+answers() {
+	[ "$(curl -s --max-time 2 "http://127.0.0.1:$PORT/alive" 2>/dev/null)" = alive ]
+}
+wait_for 600 answers || {
+	cat "$WORK/out/nginx.out" "$WORK/logs/error.log" >&2 2>/dev/null
+	echo "ci/reuse.sh: nginx did not come up" >&2
+	exit 1
+}
+
+# ---------------------------------------------------------------- helpers
+
+# get <name> <path>: one request, its status code in out/<name>.code and
+# its body in out/<name>.body.
+get() {
+	curl -s --max-time 30 -o "$WORK/out/$1.body" -w '%{http_code}' \
+		"http://127.0.0.1:$PORT$2" > "$WORK/out/$1.code" 2>/dev/null || true
+}
+
+code() {
+	cat "$WORK/out/$1.code" 2>/dev/null || true
+}
+
+body() {
+	cat "$WORK/out/$1.body" 2>/dev/null || true
+}
+
+worker() {
+	pgrep -P "$(cat "$WORK/logs/nginx.pid")" | head -1
+}
+
+# alive <pid>: the worker is still the one that was there.  Asked only
+# after /alive has been answered: a worker that died has been reaped by the
+# master by the time another one answers, and until then pgrep would still
+# list it.
+alive() {
+	answers && ps -p "$1" > /dev/null 2>&1
+}
+
+gone() {
+	! ps -p "$1" > /dev/null 2>&1
+}
+
+said_fatal() {
+	grep -q 'terminating connection due to administrator command' \
+		"$WORK/logs/error.log" "$WORK/out/nginx.out" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- the case
+
+echo "--- the server goes away under a pooled connection ---"
+
+get first /pid
+backend=$(body first)
+case $backend in
+'' | *[!0-9]*)
+	note "the first request answered $(code first) \"$backend\", not a backend pid"
+	exit 1
+	;;
+esac
+echo "  the pooled connection is backend $backend"
+
+w=$(worker)
+[ -n "$w" ] || { note "no worker to stop"; exit 1; }
+
+kill -STOP "$w"
+stopped=$w
+
+sql "select pg_terminate_backend($backend)" > /dev/null
+wait_for 100 gone "$backend" ||
+	note "backend $backend was still there 10s after pg_terminate_backend()"
+
+kill -CONT "$w"
+stopped=
+
+# The idle handler hands the FATAL to libpq, whose notice processor writes
+# it to stderr, which nginx has put into its error log.
+wait_for 100 said_fatal ||
+	echo "  (the idle handler did not log the FATAL; going on all the same)"
+
+get dead /pid
+case $(code dead) in
+200 | 500 | 502)
+	echo "  the request on the dead connection answered $(code dead)"
+	;;
+*)
+	note "the request on the dead connection got \"$(code dead)\""
+	;;
+esac
+
+if alive "$w"; then
+	echo "  worker $w is still there"
+else
+	note "worker $w is gone after the request on the dead connection"
+fi
+
+get next /pid
+if [ "$(code next)" = 200 ] && [ -n "$(body next)" ] &&
+	[ "$(body next)" != "$backend" ]
+then
+	echo "  the next request was answered on backend $(body next)"
+else
+	note "the next request answered $(code next) \"$(body next)\""
+fi
+
+echo "--- nothing in the error log that should not be there ---"
+if grep -E '\[alert\]|\[emerg\]|exited on signal|AddressSanitizer' \
+	"$WORK/logs/error.log"
+then
+	note "the log carries an alert, an emerg or a worker that died"
+else
+	echo "  no alert, no emerg, no signal"
+fi
+
+if [ -f "$WORK/logs/nginx.pid" ]; then
+	kill -QUIT "$(cat "$WORK/logs/nginx.pid")" 2>/dev/null || true
+fi
+wait "$ngx_pid" 2>/dev/null || true
+
+if [ "${REUSE_VALGRIND:-0}" = 1 ]; then
+	echo "--- what valgrind said ---"
+	if grep -niE "invalid read|invalid write|definitely lost|indirectly lost|uninitialised|uninitialized value|conditional jump|mismatched free" \
+		"$WORK"/out/valgrind.*.log
+	then
+		note "valgrind reported the lines above"
+		cat "$WORK"/out/valgrind.*.log >&2
+	else
+		echo "  valgrind found nothing"
+	fi
+fi
+
+if [ "$fail" -ne 0 ]; then
+	echo >&2
+	echo "--- the error log, last 60 lines ---" >&2
+	tail -60 "$WORK/logs/error.log" >&2 2>/dev/null || true
+fi
+
+exit $fail

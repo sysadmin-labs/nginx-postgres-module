@@ -241,6 +241,29 @@ failed:
 #endif
 }
 
+/* A connection from the pool is ready for its query, but get() is not the
+ * place to send it.  nginx calls get() from ngx_http_upstream_connect(),
+ * and goes on with the connection get() hands back once it returns.  The
+ * query used to go out from in here, and when it could not even be sent
+ * the request was ended, its connection closed, and nginx went on with a
+ * NULL connection.  So the query waits for the next step: the connection's
+ * write event, posted for this turn of the event loop, which the module's
+ * own write handler takes, as it does for a fresh connection once that is
+ * up.  An error from there ends the request the ordinary way.
+ */
+static ngx_int_t
+ngx_postgres_upstream_reuse(ngx_peer_connection_t *pc,
+    ngx_postgres_upstream_peer_data_t *pgdt)
+{
+    pgdt->state = state_db_send_query;
+
+    ngx_post_event(pc->connection->write, &ngx_posted_events);
+
+    dd("returning NGX_AGAIN");
+    return NGX_AGAIN;
+}
+
+
 ngx_int_t
 ngx_postgres_upstream_get_peer(ngx_peer_connection_t *pc, void *data)
 {
@@ -278,12 +301,7 @@ ngx_postgres_upstream_get_peer(ngx_peer_connection_t *pc, void *data)
             /* re-use keepalive peer */
             dd("re-using keepalive peer (single)");
 
-            pgdt->state = state_db_send_query;
-
-            ngx_postgres_process_events(pgdt->request);
-
-            dd("returning NGX_AGAIN");
-            return NGX_AGAIN;
+            return ngx_postgres_upstream_reuse(pc, pgdt);
         }
     }
 
@@ -311,12 +329,7 @@ ngx_postgres_upstream_get_peer(ngx_peer_connection_t *pc, void *data)
             /* re-use keepalive peer */
             dd("re-using keepalive peer (multi)");
 
-            pgdt->state = state_db_send_query;
-
-            ngx_postgres_process_events(pgdt->request);
-
-            dd("returning NGX_AGAIN");
-            return NGX_AGAIN;
+            return ngx_postgres_upstream_reuse(pc, pgdt);
         }
     }
 

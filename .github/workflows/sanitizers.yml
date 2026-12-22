@@ -79,6 +79,9 @@ jobs:
         # step below reads them
         run: ci/prepare.sh "$HOME/nginx/sbin/nginx"
 
+      - name: A pooled connection whose server went away, under the sanitizers
+        run: ci/reuse.sh "$HOME/nginx/sbin/nginx"
+
       - name: What nginx said, if something failed
         if: failure()
         run: |
