@@ -6,6 +6,12 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **The build broke under clang with `-Werror`.**  clang could not see
+  that the length a partial is put together into is always set before it
+  is used, and `-Wconditional-uninitialized`, which nginx turns on for
+  clang, made that an error: the FreeBSD job failed at
+  `ngx_postgres_processor.c:368`.  It starts at 0 now.
+
 - **Security: the default pool could run a request as another server
   line's user.**  `mode=single`, which is also what an upstream without
   `postgres_keepalive` gets, hands out whichever connection is in the

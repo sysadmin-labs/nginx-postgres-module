@@ -285,6 +285,7 @@ ngx_postgres_partial_expand(ngx_http_request_t *r, u_char *v, u_char *e,
 
     buf = NULL;
     size = 0;
+    n = 0;
 
     for (pass = 0; pass < 2; pass++) {
         n = 0;
