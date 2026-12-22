@@ -558,3 +558,57 @@ thirty-first name was written past the end of all three.
 --- error_code: 500
 --- error_log
 postgres: more than 30 parameters in one prepared query
+
+
+
+=== TEST 24: select * after the table gained a column is prepared again
+A prepared statement keeps the result columns it was planned with, and the
+server refuses to run it once a "select *" would give others: "cached plan
+must not change result type".  That request used to answer 500, once on
+every pooled connection that had prepared the statement.  Now the module
+query again, once, in the same
+request.  The count says the new statement is then used and not prepared
+anew each time: two on the connection after the first round of
+repeat_each, the dead one and the new one, and four after the second,
+which finds the last one of the first round planned for the wider table.
+--- http_config
+    upstream pg {
+        postgres_server 127.0.0.1:15432 dbname=ngxtest user=postgres;
+        postgres_keepalive max=1;
+    }
+--- config
+    location = /drop {
+        postgres_pass pg;
+        postgres_query "drop table if exists widen";
+        postgres_output none;
+    }
+
+    location = /create {
+        postgres_pass pg;
+        postgres_query "create table widen as select 1 as id, 'a'::text as a";
+        postgres_output none;
+    }
+
+    location = /alter {
+        postgres_pass pg;
+        postgres_query "alter table widen add column b text";
+        postgres_output none;
+    }
+
+    location = /t {
+        postgres_pass pg;
+        postgres_query ":select * from widen where id = :i:arg_id";
+        postgres_output text;
+    }
+
+    location = /count {
+        postgres_pass pg;
+        postgres_query "select count(*) from pg_prepared_statements";
+        postgres_output value;
+    }
+--- request eval
+["GET /drop", "GET /create", "GET /t?id=1", "GET /alter", "GET /t?id=1", "GET /t?id=1", "GET /count", "GET /drop"]
+--- response_body_like eval
+["^\$", "^\$", "^1\na\$", "^\$", "^1\na\n\\(null\\)\$", "^1\na\n\\(null\\)\$", "^[24]\$", "^\$"]
+--- no_error_log
+failed to receive result

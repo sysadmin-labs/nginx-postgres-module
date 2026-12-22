@@ -6,6 +6,18 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- **`select *` under a prepared statement failed after the table changed.**
+  A prepared statement keeps the result columns it was planned with, and
+  once the table gained or lost a column the server refused to run it:
+  `cached plan must not change result type`, a 500, once on every pooled
+  connection that had prepared it.  The module recognises that error by
+  its SQLSTATE `0A000` together with the server function that raises it,
+  `RevalidateCachedQuery`, which hold whatever language the server answers
+  in, and only for a statement it sent by name.  It sets that statement
+  aside, waits until the server is ready again and prepares the query
+  anew in another slot, once per request and within the one timeout the
+  request has.  Nothing ran the first time, so nothing runs twice.
+
 - **A prepared query with more than 30 parameter names wrote past three
   arrays.**  The names, types and values of a query's parameters go into
   arrays of 30, and nothing counted: the thirty-first name was written
@@ -102,10 +114,7 @@ Newest first.  Dates are release dates.
   reused, a prepare that fails and leaves nothing behind, and a table
   dropped and created again under a prepared statement.
 
-  The README also says what the tests found and this release does not
-  change: `select *` under a statement on a pooled connection fails once
-  per connection after the table gains a column.  The other findings of
-  that round are fixed above.
+  What the tests found on the way is fixed above.
 
 ## 1.0.0 (2026-10-13)
 

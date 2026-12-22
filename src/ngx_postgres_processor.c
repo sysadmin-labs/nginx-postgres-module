@@ -990,7 +990,8 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
              n < NGX_POSTGRES_MAX_STATEMENTS && pgdt->statements[n].query.data;
              n++)
         {
-            if (pgdt->statements[n].hash == prepared_hash
+            if (!pgdt->statements[n].dead
+                && pgdt->statements[n].hash == prepared_hash
                 && pgdt->statements[n].query.len == query_len
                 && ngx_memcmp(pgdt->statements[n].query.data, query,
                               query_len) == 0)
@@ -1026,6 +1027,9 @@ ngx_postgres_upstream_send_query(ngx_http_request_t *r, ngx_connection_t *pgxc,
             ngx_sprintf((u_char *) prepared_name, "ngxp%ui%Z", n);
 
             if (matched) {
+                pgdt->prepare.slot = n;
+                pgdt->prepare.named = 1;
+
                 pgrc = PQsendQueryPrepared(pgdt->pgconn, prepared_name,
                                            paramnum, (const char **) Values,
                                            NULL, NULL, 0);
@@ -1189,6 +1193,8 @@ ngx_postgres_upstream_get_prepare(ngx_http_request_t *r, ngx_connection_t *pgxc,
         pgdt->statements[pp->slot].query.data = text;
         pgdt->statements[pp->slot].query.len = len;
 
+        pp->named = 1;
+
         pgrc = PQsendQueryPrepared(pgdt->pgconn, pp->name, pp->nparams,
                                    pp->values, NULL, NULL, 0);
         dd("Sent query prepared");
@@ -1245,6 +1251,27 @@ ngx_postgres_upstream_query_sent(ngx_http_request_t *r, ngx_connection_t *pgxc,
     return NGX_DONE;
 }
 
+/* "cached plan must not change result type": the server checks a prepared
+ * statement against its tables before it runs it, and refuses one whose
+ * result columns would change, after a "select *" table gained or lost a
+ * column.  That is SQLSTATE 0A000 from RevalidateCachedQuery(); the two
+ * together are this check and nothing else, and neither is translated
+ * with lc_messages, as the message is.
+ */
+static ngx_uint_t
+ngx_postgres_stale_plan(PGresult *res)
+{
+    char  *state, *func;
+
+    state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+    func = PQresultErrorField(res, PG_DIAG_SOURCE_FUNCTION);
+
+    return state != NULL && func != NULL
+           && ngx_strcmp(state, "0A000") == 0
+           && ngx_strcmp(func, "RevalidateCachedQuery") == 0;
+}
+
+
 ngx_int_t
 ngx_postgres_upstream_get_result(ngx_http_request_t *r, ngx_connection_t *pgxc,
     ngx_postgres_upstream_peer_data_t *pgdt)
@@ -1291,6 +1318,33 @@ ngx_postgres_upstream_get_result(ngx_http_request_t *r, ngx_connection_t *pgxc,
     }
 
     pgrc = PQresultStatus(res);
+
+    if (pgrc == PGRES_FATAL_ERROR && pgdt->prepare.named
+        && !pgdt->prepare.replanned && ngx_postgres_stale_plan(res))
+    {
+        /* The statement was planned for other columns than the table has
+         * now, see ngx_postgres_stale_plan().  Nothing ran.  Set it aside,
+         * wait until the server is ready again, and prepare the query
+         * anew; the request keeps the one timeout it had.
+         */
+        ngx_log_error(NGX_LOG_INFO, pgxc->log, 0,
+                      "postgres: prepared statement \"ngxp%ui\" no longer"
+                      " fits its table, preparing it again",
+                      pgdt->prepare.slot);
+
+        PQclear(res);
+
+        pgdt->statements[pgdt->prepare.slot].dead = 1;
+        pgdt->prepare.named = 0;
+        pgdt->prepare.replan = 1;
+        pgdt->prepare.replanned = 1;
+
+        pgxc->log->action = "waiting for ACK from PostgreSQL database";
+        pgdt->state = state_db_get_ack;
+
+        return ngx_postgres_upstream_get_ack(r, pgxc, pgdt);
+    }
+
     if ((pgrc != PGRES_COMMAND_OK) && (pgrc != PGRES_TUPLES_OK)) {
         dd("receiving result failed");
         ngx_log_error(NGX_LOG_ERR, pgxc->log, 0,
@@ -1429,8 +1483,8 @@ ngx_postgres_upstream_get_ack(ngx_http_request_t *r, ngx_connection_t *pgxc,
         return NGX_AGAIN;
     }
 
-    /* remove result timeout */
-    if (pgxc->read->timer_set) {
+    /* remove result timeout, unless the query goes out again */
+    if (pgxc->read->timer_set && !pgdt->prepare.replan) {
         ngx_del_timer(pgxc->read);
     }
 
@@ -1449,6 +1503,15 @@ ngx_postgres_upstream_get_ack(ngx_http_request_t *r, ngx_connection_t *pgxc,
     }
 
     dd("ACK received successfully");
+
+    if (pgdt->prepare.replan) {
+        pgdt->prepare.replan = 0;
+
+        pgxc->log->action = "sending query to PostgreSQL database";
+        pgdt->state = state_db_send_query;
+
+        return ngx_postgres_upstream_send_query(r, pgxc, pgdt);
+    }
 
     pgxc->log->action = "being idle on PostgreSQL database";
     pgdt->state = state_db_idle;

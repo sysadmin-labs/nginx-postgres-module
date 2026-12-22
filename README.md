@@ -134,13 +134,14 @@ remembers up to 256 of them; a query beyond that goes out with its
 parameters, unprepared.  A prepare that fails is not remembered, and that
 request sends its query with its parameters instead.
 
-A prepared statement keeps the result columns it was planned with.  A
-`select *` from a table that has gained a column since fails once on each
-pooled connection that prepared it, with `cached plan must not change
-result type` and a `500`; that connection is closed, and the next one
-prepares the statement again.  A statement that names its columns is
-planned anew without an error, even when the table was dropped and created
-again under it.
+A prepared statement keeps the result columns it was planned with, and the
+server refuses to run one whose `select *` would now give others, after
+the table gained or lost a column: `cached plan must not change result
+type`.  The module then sets that statement aside and prepares the query
+again within the same request, once, so the answer has the new columns;
+the old statement stays on the connection, unused, and its slot counts
+toward the 256.  A statement that names its columns is planned anew by the
+server itself, even when the table was dropped and created again under it.
 
 Two more forms build the query out of variables.  A query of nothing but a
 colon and a lowercase word, `:list`, takes its text from `$sql` and puts the

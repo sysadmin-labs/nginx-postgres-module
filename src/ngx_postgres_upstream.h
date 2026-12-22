@@ -56,6 +56,12 @@ typedef struct {
     ngx_uint_t                         slot;
     unsigned                           ok:1;
     unsigned                           failed:1;
+    /* the query went out as statement "slot" */
+    unsigned                           named:1;
+    /* that statement's plan was stale: prepare again once the server is
+     * ready, and only once per request */
+    unsigned                           replan:1;
+    unsigned                           replanned:1;
 } ngx_postgres_prepare_t;
 
 typedef struct {

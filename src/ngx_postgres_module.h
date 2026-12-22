@@ -54,11 +54,15 @@
  * look it up by.  The hash alone is not the statement, two queries can
  * share one.  The text lives in the pool of the connection it was prepared
  * on and goes away with it.  An entry is free while query.data is NULL,
- * and the statement in slot n is called "ngxp<n>" on the server.
+ * and the statement in slot n is called "ngxp<n>" on the server.  A dead
+ * one was planned for columns the table no longer has: it is not used
+ * again, and its slot is not given to another statement, because the
+ * server still has it under that name.
  */
 typedef struct {
     ngx_uint_t                          hash;
     ngx_str_t                           query;
+    unsigned                            dead:1;
 } ngx_postgres_statement_t;
 
 
