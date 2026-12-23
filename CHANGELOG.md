@@ -2,6 +2,25 @@
 
 Newest first.  Dates are release dates.
 
+## 1.0.2 (2026-12-23)
+
+### Fixed
+
+- **The module did not build against freenginx.**  1.0.0 and 1.0.1
+  stopped at `unknown type name
+  'ngx_http_script_complex_value_end_code_t'`.  The code that ends a
+  complex value exists from nginx 1.30.4 and 1.31.3, and the module took
+  it by the version number; freenginx 1.30.4 reports that number and has
+  no such code.  It is left out there now, as for an nginx before 1.30.4.
+  Nothing changes for nginx.
+
+### Changed
+
+- CI: Build & Test builds the module against freenginx 1.30.4 and runs
+  the suite, `ci/prepare.sh` and `ci/reuse.sh` there.  `ci/build.sh`
+  takes `freenginx-<version>` for that and fetches from freenginx.org;
+  the release is pinned in `.github/versions.env` like the nginx ones.
+
 ## 1.0.1 (2026-12-22)
 
 ### Fixed

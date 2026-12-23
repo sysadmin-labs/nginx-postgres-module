@@ -93,6 +93,57 @@ jobs:
             echo "no $log"
           fi
 
+  freenginx:
+    name: freenginx
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # freenginx reports a version of nginx's 1.30 line and has no
+    # ngx_http_script_complex_value_end_code(): 1.0.0 and 1.0.1 took the
+    # version for the interface and did not compile there.  www/freenginx
+    # ships the module, so it is built and asked here.
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          packages: libpq-dev postgresql postgresql-client
+
+      - name: Build freenginx
+        run: |
+          . .github/versions.env
+          ci/build.sh "freenginx-$FREENGINX_VERSION" "$HOME/freenginx"
+
+      - name: Start a PostgreSQL for the suite
+        run: ci/postgres.sh
+
+      - name: Run the test suite
+        run: |
+          TEST_NGINX_NO_SHUFFLE=1 \
+            TEST_NGINX_BINARY="$HOME/freenginx/sbin/nginx" prove -r t/
+
+      - name: One worker goes on answering while a prepare waits
+        run: ci/prepare.sh "$HOME/freenginx/sbin/nginx"
+
+      - name: A pooled connection whose server went away
+        run: ci/reuse.sh "$HOME/freenginx/sbin/nginx"
+
+      - name: What freenginx said, if something failed
+        if: failure()
+        run: |
+          conf=t/servroot/conf/nginx.conf
+          if [ -s "$conf" ]; then
+            echo "--- $conf, as the last block left it ---"
+            cat "$conf"
+          fi
+          log=t/servroot/logs/error.log
+          if [ -s "$log" ]; then
+            echo "--- $log, last 200 lines ---"
+            tail -200 "$log"
+          else
+            echo "no $log"
+          fi
+
   dynamic:
     name: loadable module
     needs: pins

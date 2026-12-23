@@ -319,6 +319,9 @@ ci/prepare.sh /tmp/nginx-postgres/sbin/nginx
 ci/reuse.sh /tmp/nginx-postgres/sbin/nginx
 ```
 
+`ci/build.sh freenginx-1.30.4 /tmp/freenginx-postgres` builds freenginx
+instead, from freenginx.org.
+
 `ci/postgres.sh` starts a cluster of its own in `ci-work/`, with the rows
 the suite expects, and throws it away with that directory.  It does not
 touch a system cluster, and it leaves an already running server on its port

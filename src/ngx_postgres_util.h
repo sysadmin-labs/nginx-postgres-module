@@ -39,9 +39,14 @@ extern ngx_module_t  ngx_http_rewrite_module;
  * stable branch and from 1.31.3 in the mainline one -- it came with the fix
  * for CVE-2026-42533 -- and not before.  Two ranges, because the two
  * branches were given it at different points.
+ *
+ * freenginx reports versions of the same lines and has no such code: its
+ * complex value ends as it did in nginx before, so the version alone does
+ * not tell.
  */
-#if (nginx_version >= 1031003) \
-    || (nginx_version >= 1030004 && nginx_version < 1031000)
+#if !(defined freenginx) \
+    && ((nginx_version >= 1031003) \
+        || (nginx_version >= 1030004 && nginx_version < 1031000))
 #define NGX_POSTGRES_HAVE_COMPLEX_VALUE_END  1
 #else
 #define NGX_POSTGRES_HAVE_COMPLEX_VALUE_END  0
